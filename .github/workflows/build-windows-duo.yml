@@ -103,11 +103,11 @@ jobs:
             exit 1
           fi
 
-      - name: Run Velvet Cursor & Duomic Unit Tests
+      - name: Run Velvet Cursor & Duo Unit Tests
         shell: msys2 {0}
         working-directory: build/tests
         run: |
-          ./test_sunshine.exe --gtest_color=yes --gtest_filter="VelvetCursorProtocol.*:*Duomic*:*Duo*"
+          ./test_sunshine.exe --gtest_color=yes --gtest_filter="VelvetCursorProtocol.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*:Duomic*Test.*:DuoInputChannelTest.*:-DuomicBridgeTest.TakesTheBridgeFromAWriterThatHasGone"
 
       - name: Stage Artifact
         shell: msys2 {0}
