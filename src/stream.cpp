@@ -61,7 +61,7 @@ constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for s
 constexpr int IDX_CURSOR_SHAPE = 17;  ///< Control-stream message index for Velvet cursor shape updates.
 constexpr int IDX_SET_LOCAL_CURSOR_MODE = 18;  ///< Control-stream message index for Velvet local cursor mode toggles.
 
-static const std::array<short, 19> packetTypes = {
+static constexpr std::array<short, 19> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
   0x0301,  // Invalidate reference frames
