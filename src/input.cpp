@@ -475,6 +475,7 @@ namespace input {
           while (!display_cursor.compare_exchange_weak(visible, !visible)) {
             // A failed comparison refreshes visible for the next attempt.
           }
+          sync_capture_cursor();
           return 1;
         }
     }

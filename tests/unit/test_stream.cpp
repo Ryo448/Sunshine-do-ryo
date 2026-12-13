@@ -30,6 +30,7 @@ namespace stream {
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   bool test_receive_ping_endpoints(bool session_id_pings);
   std::optional<std::pair<std::uint32_t, std::uint32_t>> test_accepted_peer_timeout();
+  bool test_encode_large_cursor_control_packet();
 
   namespace fec {
     /**
@@ -173,4 +174,11 @@ TEST(ControlPacketTests, AcceptsTypeAndPayload) {
   ASSERT_TRUE(message);
   EXPECT_EQ(message->first, 0x0206);
   EXPECT_EQ(message->second, "abc");
+}
+
+/**
+ * @brief Encrypt and decrypt a full 96x96 Velvet 0x5560 cursor packet through the dynamic control encoder.
+ */
+TEST(StreamControlTests, EncryptsAndDecryptsMaxSizeCursorShapePacket) {
+  EXPECT_TRUE(stream::test_encode_large_cursor_control_packet());
 }

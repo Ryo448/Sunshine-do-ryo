@@ -1365,28 +1365,38 @@ namespace platf::dxgi {
 
   capture_e display_ddup_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     HRESULT status;
-    DXGI_OUTDUPL_FRAME_INFO frame_info;
+    DXGI_OUTDUPL_FRAME_INFO frame_info {};
 
     resource_t::pointer res_p {};
     auto capture_status = dup.next_frame(frame_info, timeout, &res_p);
     resource_t res {res_p};
 
+    const bool cursor_visibility_changed =
+      cursor_visible != last_cursor_visible && !std::holds_alternative<std::monostate>(last_frame_variant);
+
     if (capture_status != capture_e::ok) {
-      return capture_status;
+      if (!(capture_status == capture_e::timeout && cursor_visibility_changed)) {
+        return capture_status;
+      }
     }
 
-    const bool mouse_update_flag = frame_info.LastMouseUpdateTime.QuadPart != 0 || frame_info.PointerShapeBufferSize > 0;
-    const bool frame_update_flag = frame_info.LastPresentTime.QuadPart != 0;
-    const bool update_flag = mouse_update_flag || frame_update_flag;
+    const bool mouse_update_flag =
+      capture_status == capture_e::ok && (frame_info.LastMouseUpdateTime.QuadPart != 0 || frame_info.PointerShapeBufferSize > 0);
+    const bool frame_update_flag = capture_status == capture_e::ok && frame_info.LastPresentTime.QuadPart != 0;
+    const bool update_flag = mouse_update_flag || frame_update_flag || cursor_visibility_changed;
 
     if (!update_flag) {
       return capture_e::timeout;
     }
 
+    last_cursor_visible = cursor_visible;
+
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
       // Translate QueryPerformanceCounter() value to steady_clock time point
       frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
+    } else if (cursor_visibility_changed) {
+      frame_timestamp = std::chrono::steady_clock::now();
     }
 
     if (frame_info.PointerShapeBufferSize > 0) {
