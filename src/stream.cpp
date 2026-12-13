@@ -5,9 +5,11 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <optional>
 #include <queue>
 #include <utility>
@@ -38,6 +40,7 @@ extern "C" {
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "utility.h"
+#include "velvet_cursor.h"
 
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
 constexpr int IDX_START_B = 1;  ///< Control-stream message index for the second stream-start packet.
@@ -55,8 +58,10 @@ constexpr int IDX_SET_MOTION_EVENT = 13;  ///< Control-stream message index for 
 constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set rgb led.
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
+constexpr int IDX_CURSOR_SHAPE = 17;  ///< Control-stream message index for Velvet cursor shape updates.
+constexpr int IDX_SET_LOCAL_CURSOR_MODE = 18;  ///< Control-stream message index for Velvet local cursor mode toggles.
 
-static const std::array<short, 17> packetTypes = {
+static const std::array<short, 19> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
   0x0301,  // Invalidate reference frames
@@ -74,7 +79,18 @@ static const std::array<short, 17> packetTypes = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
+  0x5560,  // Cursor shape update (Velvet local cursor extension)
+  0x5561,  // Set local cursor mode (Velvet local cursor extension)
 };
+
+static_assert(
+  static_cast<std::uint16_t>(packetTypes[IDX_CURSOR_SHAPE]) == velvet_cursor::packet_type_cursor_shape,
+  "IDX_CURSOR_SHAPE must equal 0x5560"
+);
+static_assert(
+  static_cast<std::uint16_t>(packetTypes[IDX_SET_LOCAL_CURSOR_MODE]) == velvet_cursor::packet_type_set_local_cursor_mode,
+  "IDX_SET_LOCAL_CURSOR_MODE must equal 0x5561"
+);
 
 namespace asio = boost::asio;
 namespace sys = boost::system;
@@ -564,6 +580,10 @@ namespace stream {
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
+
+      std::atomic<bool> local_cursor_mode {false};  ///< Whether Velvet local cursor mode is active for this session.
+      velvet_cursor::session_dedup_state_t cursor_dedup {};  ///< Deduplication state for outbound 0x5560 cursor updates.
+      std::uint64_t last_cursor_seq {0};  ///< Last processed cursor monitor generation for this session.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
@@ -574,6 +594,12 @@ namespace stream {
     safe::signal_t controlEnd;  ///< Signal raised when the control channel exits.
 
     std::atomic<session::state_e> state;  ///< Current lifecycle state observed by stream workers.
+
+    ~session_t() {
+      if (control.local_cursor_mode.exchange(false, std::memory_order_acq_rel)) {
+        velvet_cursor::release_local_cursor();
+      }
+    }
   };
 
   /**
@@ -582,15 +608,15 @@ namespace stream {
    * returns empty string_view on failure
    * returns string_view pointing to payload data
    */
-  template<std::size_t max_payload_size>
-  static inline std::string_view encode_control(session_t *session, const std::string_view &plaintext, std::array<std::uint8_t, max_payload_size> &tagged_cipher) {
-    static_assert(
-      max_payload_size >= sizeof(control_encrypted_t) + sizeof(crypto::cipher::tag_size),
-      "max_payload_size >= sizeof(control_encrypted_t) + sizeof(crypto::cipher::tag_size)"
-    );
-
+  static inline std::string_view encode_control_buffer(session_t *session, const std::string_view &plaintext, std::uint8_t *tagged_cipher_data, std::size_t tagged_cipher_size) {
     if (session->config.controlProtocolType != 13) {
       return plaintext;
+    }
+
+    const std::size_t required_size = sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(plaintext.size()) + crypto::cipher::tag_size;
+    if (tagged_cipher_size < required_size) {
+      BOOST_LOG(error) << "Encrypted control buffer too small: "sv << tagged_cipher_size << " < "sv << required_size;
+      return {};
     }
 
     auto seq = session->control.seq++;
@@ -616,7 +642,7 @@ namespace stream {
       iv[0] = (std::uint8_t) seq;
     }
 
-    auto packet = (control_encrypted_p) tagged_cipher.data();
+    auto packet = (control_encrypted_p) tagged_cipher_data;
 
     auto bytes = session->control.cipher.encrypt(plaintext, packet->payload(), &iv);
     if (bytes <= 0) {
@@ -624,13 +650,39 @@ namespace stream {
       return {};
     }
 
-    std::uint16_t packet_length = bytes + crypto::cipher::tag_size + sizeof(control_encrypted_t::seq);
+    const std::size_t full_packet_length = static_cast<std::size_t>(bytes) + crypto::cipher::tag_size + sizeof(control_encrypted_t::seq);
+    if (full_packet_length > std::numeric_limits<std::uint16_t>::max()) {
+      BOOST_LOG(error) << "Encrypted control payload exceeds uint16_t length: "sv << full_packet_length;
+      return {};
+    }
 
-    packet->encryptedHeaderType = util::endian::little(0x0001);
+    const auto packet_length = static_cast<std::uint16_t>(full_packet_length);
+
+    packet->encryptedHeaderType = util::endian::little(static_cast<std::uint16_t>(0x0001));
     packet->length = util::endian::little(packet_length);
     packet->seq = util::endian::little(seq);
 
-    return std::string_view {(char *) tagged_cipher.data(), packet_length + sizeof(control_encrypted_t) - sizeof(control_encrypted_t::seq)};
+    return std::string_view {(char *) tagged_cipher_data, static_cast<std::size_t>(packet_length) + sizeof(control_encrypted_t) - sizeof(control_encrypted_t::seq)};
+  }
+
+  template<std::size_t max_payload_size>
+  static inline std::string_view encode_control(session_t *session, const std::string_view &plaintext, std::array<std::uint8_t, max_payload_size> &tagged_cipher) {
+    static_assert(
+      max_payload_size >= sizeof(control_encrypted_t) + sizeof(crypto::cipher::tag_size),
+      "max_payload_size >= sizeof(control_encrypted_t) + sizeof(crypto::cipher::tag_size)"
+    );
+
+    return encode_control_buffer(session, plaintext, tagged_cipher.data(), tagged_cipher.size());
+  }
+
+  static inline std::string_view encode_control(session_t *session, const std::string_view &plaintext, std::vector<std::uint8_t> &tagged_cipher) {
+    if (session->config.controlProtocolType != 13) {
+      return plaintext;
+    }
+
+    const std::size_t required_size = sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(plaintext.size()) + crypto::cipher::tag_size;
+    tagged_cipher.resize(required_size);
+    return encode_control_buffer(session, plaintext, tagged_cipher.data(), tagged_cipher.size());
   }
 
   /**
@@ -1189,6 +1241,60 @@ namespace stream {
   }
 
   /**
+   * @brief Disable Velvet local cursor mode for a session and release host cursor suppression if active.
+   */
+  void disable_local_cursor(session_t *session) {
+    if (session->control.local_cursor_mode.exchange(false, std::memory_order_acq_rel)) {
+      velvet_cursor::release_local_cursor();
+    }
+    session->control.cursor_dedup.reset();
+    session->control.last_cursor_seq = 0;
+  }
+
+  /**
+   * @brief Send a Velvet cursor shape update (`0x5560`) over the encrypted ENet control stream.
+   *
+   * Uses heap-backed buffers so payloads up to 36,878 bytes (40KB encrypted envelope) never overflow the stack.
+   */
+  int send_cursor_shape(session_t *session, const std::vector<std::uint8_t> &shape_payload) {
+    if (!session->control.peer) {
+      return -1;
+    }
+
+    if (shape_payload.size() < velvet_cursor::shape_header_bytes ||
+        shape_payload.size() > velvet_cursor::max_shape_payload_bytes) {
+      BOOST_LOG(warning) << "Refusing to send invalid Velvet cursor shape payload of size: "sv << shape_payload.size();
+      return -1;
+    }
+
+    std::vector<std::uint8_t> plaintext(sizeof(control_header_v2) + shape_payload.size());
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = util::endian::little(static_cast<std::uint16_t>(packetTypes[IDX_CURSOR_SHAPE]));
+    header->payloadLength = util::endian::little(static_cast<std::uint16_t>(shape_payload.size()));
+    std::memcpy(plaintext.data() + sizeof(control_header_v2), shape_payload.data(), shape_payload.size());
+
+    std::vector<std::uint8_t> encrypted_payload;
+    auto payload = encode_control(
+      session,
+      std::string_view {reinterpret_cast<const char *>(plaintext.data()), plaintext.size()},
+      encrypted_payload
+    );
+    if (payload.empty()) {
+      BOOST_LOG(warning) << "Couldn't encrypt Velvet cursor shape update"sv;
+      return -1;
+    }
+
+    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+      TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
+      BOOST_LOG(warning) << "Couldn't send Velvet cursor shape update to ["sv << addr << ':' << port << ']';
+      return -1;
+    }
+
+    session->broadcast_ref->control_server.flush();
+    return 0;
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1239,6 +1345,44 @@ namespace stream {
         << "lastFrame [" << lastFrame << ']';
 
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
+    });
+
+    server->map(packetTypes[IDX_SET_LOCAL_CURSOR_MODE], [](session_t *session, const std::string_view &payload) {
+      if (!velvet_cursor::client_supports_local_cursor(static_cast<std::uint32_t>(session->config.mlFeatureFlags))) {
+        BOOST_LOG(debug) << "Ignoring IDX_SET_LOCAL_CURSOR_MODE from client without ML_FF_VELVET_LOCAL_CURSOR"sv;
+        return;
+      }
+
+      velvet_cursor::mode_request_t req {};
+      if (!velvet_cursor::parse_mode_request(payload, req)) {
+        BOOST_LOG(warning) << "Ignoring malformed IDX_SET_LOCAL_CURSOR_MODE payload (size="sv << payload.size() << ')';
+        return;
+      }
+
+      if (req.enabled) {
+        BOOST_LOG(info) << "Enabling Velvet local cursor mode"sv;
+        const auto target_seq = velvet_cursor::current_sequence() + 1u;
+        if (!session->control.local_cursor_mode.exchange(true, std::memory_order_acq_rel)) {
+          velvet_cursor::acquire_local_cursor();
+        }
+        session->control.cursor_dedup.reset();
+        session->control.last_cursor_seq = 0;
+        velvet_cursor::request_immediate_capture();
+
+        std::uint64_t snap_seq = 0;
+        if (auto snap = velvet_cursor::wait_for_snapshot(target_seq, 50ms, &snap_seq)) {
+          if (auto update_payload = session->control.cursor_dedup.build_update_payload(*snap)) {
+            if (send_cursor_shape(session, *update_payload) == 0) {
+              session->control.last_cursor_seq = snap_seq;
+            }
+          } else {
+            session->control.last_cursor_seq = snap_seq;
+          }
+        }
+      } else {
+        BOOST_LOG(info) << "Disabling Velvet local cursor mode"sv;
+        disable_local_cursor(session);
+      }
     });
 
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
@@ -1344,6 +1488,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      bool any_local_cursor_active = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1365,6 +1510,7 @@ namespace stream {
           }
 
           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
+            disable_local_cursor(session);
             pos = server->_sessions->erase(pos);
 
             if (session->control.peer) {
@@ -1399,6 +1545,22 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            if (session->control.peer && session->control.local_cursor_mode.load(std::memory_order_acquire)) {
+              any_local_cursor_active = true;
+              const auto cursor_seq = velvet_cursor::current_sequence();
+              if (cursor_seq != 0u && cursor_seq != session->control.last_cursor_seq) {
+                if (auto snap = velvet_cursor::latest_snapshot()) {
+                  if (auto update_payload = session->control.cursor_dedup.build_update_payload(*snap)) {
+                    if (send_cursor_shape(session, *update_payload) == 0) {
+                      session->control.last_cursor_seq = cursor_seq;
+                    }
+                  } else {
+                    session->control.last_cursor_seq = cursor_seq;
+                  }
+                }
+              }
+            }
           }
 
           ++pos;
@@ -1411,7 +1573,7 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      server->iterate(any_local_cursor_active ? 16ms : 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1429,6 +1591,8 @@ namespace stream {
     auto lg = server->_sessions.lock();
     for (auto pos = std::begin(*server->_sessions); pos != std::end(*server->_sessions); ++pos) {
       auto session = *pos;
+
+      disable_local_cursor(session);
 
       // We may not have gotten far enough to have an ENet connection yet
       if (session->control.peer) {
@@ -2264,6 +2428,7 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
+      disable_local_cursor(&session);
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input);
@@ -2295,6 +2460,7 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
+      disable_local_cursor(&session);
       session.input = input::alloc(session.mail, session.input_session_id);
 
       session.broadcast_ref = broadcast.ref();

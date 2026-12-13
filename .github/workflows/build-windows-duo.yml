@@ -1,0 +1,123 @@
+---
+name: Build Windows Duo
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - Duo
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  build_windows_duo:
+    name: Windows-AMD64 (Duo)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e  # v2.33.0
+        with:
+          msystem: ucrt64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-curl-winssl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-MinHook
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: 'lts/*'
+
+      - name: NodeJS Path
+        shell: pwsh
+        run: |
+          $NODEJS_BINARY_PATH = (Get-Command node).Source
+          $NODEJS_PATH = Split-Path -Path "$NODEJS_BINARY_PATH" -Parent
+          echo "NODEJS_PATH=$NODEJS_PATH" >> $env:GITHUB_ENV
+
+      - name: Configure and Build Windows Duo
+        shell: msys2 {0}
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          NODEJS_PATH=$(cygpath "$NODEJS_PATH")
+          export PATH="$PATH:$NODEJS_PATH"
+
+          cmake \
+            -B build \
+            -G Ninja \
+            -S . \
+            -DBUILD_WERROR=ON \
+            -DBUILD_TESTS=ON \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_PUBLISHER_NAME="Black-Seraph" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://www.black-seraph.com" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/DuoStream/Duo/issues"
+
+          ninja -C build sunshine test_sunshine
+
+      - name: Check Windows linkage
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          linkage="$(ldd build/sunshine.exe)"
+          echo "${linkage}"
+          unexpected="$(awk '
+            BEGIN { IGNORECASE = 1 }
+            $1 == "zlib1.dll" { next }
+            $1 ~ /^api-ms-win-/ { next }
+            $1 ~ /^ext-ms-win-/ { next }
+            $0 ~ /=>[[:space:]]+not found/ { print }
+            $0 ~ /=>[[:space:]]+\/(clangarm64|clang64|mingw32|mingw64|ucrt64)\/bin\// { print }
+          ' <<< "${linkage}")"
+          if [[ -n "${unexpected}" ]]; then
+            echo "Unexpected runtime dependencies:"
+            echo "${unexpected}"
+            exit 1
+          fi
+
+      - name: Run Velvet Cursor & Duomic Unit Tests
+        shell: msys2 {0}
+        working-directory: build/tests
+        run: |
+          ./test_sunshine.exe --gtest_color=yes --gtest_filter="VelvetCursorProtocol.*:*Duomic*:*Duo*"
+
+      - name: Stage Artifact
+        shell: msys2 {0}
+        run: |
+          mkdir -p artifacts
+          cp build/sunshine.exe artifacts/sunshine.exe
+
+      - name: Upload Sunshine Duo Binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sunshine-duo-windows-amd64
+          path: artifacts/sunshine.exe
+          if-no-files-found: error

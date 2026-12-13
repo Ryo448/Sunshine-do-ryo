@@ -1,0 +1,573 @@
+/**
+ * @file src/velvet_cursor.cpp
+ * @brief Windows/Duo host-side cursor suppression and shape capture service for the Velvet Local Cursor Protocol.
+ */
+
+// local includes
+#include "velvet_cursor.h"
+
+// standard includes
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+// local includes
+#include "logging.h"
+#include "platform/common.h"
+#include "utility.h"
+
+#ifdef _WIN32
+  #include <Windows.h>
+  #include "platform/windows/misc.h"
+#endif
+
+using namespace std::literals;
+
+namespace velvet_cursor {
+
+#ifdef _WIN32
+  namespace {
+
+    using MagInitializeFn = BOOL(WINAPI *)();
+    using MagUninitializeFn = BOOL(WINAPI *)();
+    using MagShowSystemCursorFn = BOOL(WINAPI *)(BOOL);
+
+    /**
+     * @brief Dynamic loader and RAII wrapper for `Magnification.dll` cursor suppression.
+     *
+     * All calls (`init`, `set_hidden`, `uninit`) MUST be invoked from the same desktop-synced thread.
+     */
+    class magnification_cursor_suppressor_t {
+    public:
+      ~magnification_cursor_suppressor_t() {
+        uninit();
+        if (module_) {
+          FreeLibrary(module_);
+          module_ = nullptr;
+        }
+      }
+
+      bool ensure_loaded() {
+        if (load_attempted_) {
+          return mag_init_ != nullptr && mag_uninit_ != nullptr && mag_show_cursor_ != nullptr;
+        }
+        load_attempted_ = true;
+
+        module_ = LoadLibraryW(L"Magnification.dll");
+        if (!module_) {
+          BOOST_LOG(warning) << "Velvet cursor: Failed to load Magnification.dll [0x"sv
+                             << util::hex(GetLastError()).to_string_view() << ']';
+          return false;
+        }
+
+        mag_init_ = reinterpret_cast<MagInitializeFn>(reinterpret_cast<void *>(GetProcAddress(module_, "MagInitialize")));
+        mag_uninit_ = reinterpret_cast<MagUninitializeFn>(reinterpret_cast<void *>(GetProcAddress(module_, "MagUninitialize")));
+        mag_show_cursor_ = reinterpret_cast<MagShowSystemCursorFn>(reinterpret_cast<void *>(GetProcAddress(module_, "MagShowSystemCursor")));
+
+        if (!mag_init_ || !mag_uninit_ || !mag_show_cursor_) {
+          BOOST_LOG(warning) << "Velvet cursor: Magnification.dll missing required exports"sv;
+          FreeLibrary(module_);
+          module_ = nullptr;
+          mag_init_ = nullptr;
+          mag_uninit_ = nullptr;
+          mag_show_cursor_ = nullptr;
+          return false;
+        }
+
+        return true;
+      }
+
+      bool init() {
+        if (initialized_) {
+          return true;
+        }
+        if (!ensure_loaded()) {
+          return false;
+        }
+        if (!mag_init_()) {
+          BOOST_LOG(warning) << "Velvet cursor: MagInitialize() failed [0x"sv
+                             << util::hex(GetLastError()).to_string_view() << ']';
+          return false;
+        }
+        initialized_ = true;
+        return true;
+      }
+
+      bool set_hidden(bool hidden) {
+        if (!init()) {
+          return false;
+        }
+        const BOOL show = hidden ? FALSE : TRUE;
+        if (!mag_show_cursor_(show)) {
+          BOOST_LOG(warning) << "Velvet cursor: MagShowSystemCursor("sv << (show ? "TRUE"sv : "FALSE"sv)
+                             << ") failed [0x"sv << util::hex(GetLastError()).to_string_view() << ']';
+          return false;
+        }
+        currently_hidden_ = hidden;
+        return true;
+      }
+
+      void uninit() {
+        if (!initialized_) {
+          return;
+        }
+        if (currently_hidden_ && mag_show_cursor_) {
+          if (!mag_show_cursor_(TRUE)) {
+            BOOST_LOG(warning) << "Velvet cursor: Failed to restore host cursor via MagShowSystemCursor(TRUE) [0x"sv
+                               << util::hex(GetLastError()).to_string_view() << ']';
+          }
+          currently_hidden_ = false;
+        }
+        if (mag_uninit_) {
+          mag_uninit_();
+        }
+        initialized_ = false;
+      }
+
+    private:
+      bool load_attempted_ = false;
+      bool initialized_ = false;
+      bool currently_hidden_ = false;
+      HMODULE module_ = nullptr;
+      MagInitializeFn mag_init_ = nullptr;
+      MagUninitializeFn mag_uninit_ = nullptr;
+      MagShowSystemCursorFn mag_show_cursor_ = nullptr;
+    };
+
+    bool read_bitmap_bgra(HDC screen_dc, HBITMAP hbm, int width, int height, std::vector<std::uint32_t> &pixels) {
+      if (!hbm || width <= 0 || height <= 0 || width > 1024 || height > 2048) {
+        return false;
+      }
+
+      pixels.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+
+      BITMAPINFO bmi {};
+      bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      bmi.bmiHeader.biWidth = width;
+      bmi.bmiHeader.biHeight = -height;  // top-down DIB
+      bmi.bmiHeader.biPlanes = 1;
+      bmi.bmiHeader.biBitCount = 32;
+      bmi.bmiHeader.biCompression = BI_RGB;
+
+      const int lines = GetDIBits(
+        screen_dc,
+        hbm,
+        0,
+        static_cast<UINT>(height),
+        pixels.data(),
+        &bmi,
+        DIB_RGB_COLORS
+      );
+      return lines == height;
+    }
+
+    /**
+     * @brief Extract a Windows `HCURSOR` into a normalized, <=96x96 RGBA8888 `cursor_image_t`.
+     */
+    bool extract_cursor_bitmap(HCURSOR hcursor, cursor_image_t &out) {
+      if (!hcursor) {
+        return false;
+      }
+
+      ICONINFO ii {};
+      if (!GetIconInfo(hcursor, &ii)) {
+        return false;
+      }
+      auto cleanup_icon = util::fail_guard([&ii]() {
+        if (ii.hbmMask) {
+          DeleteObject(ii.hbmMask);
+        }
+        if (ii.hbmColor) {
+          DeleteObject(ii.hbmColor);
+        }
+      });
+
+      HDC screen_dc = GetDC(nullptr);
+      if (!screen_dc) {
+        return false;
+      }
+      auto cleanup_dc = util::fail_guard([screen_dc]() {
+        ReleaseDC(nullptr, screen_dc);
+      });
+
+      int src_w = 0;
+      int src_h = 0;
+      std::vector<std::uint8_t> rgba;
+
+      if (ii.hbmColor != nullptr) {
+        BITMAP bm_color {};
+        if (GetObjectW(ii.hbmColor, sizeof(BITMAP), &bm_color) == 0 ||
+            bm_color.bmWidth <= 0 || bm_color.bmHeight == 0) {
+          return false;
+        }
+        src_w = bm_color.bmWidth;
+        src_h = std::abs(bm_color.bmHeight);
+
+        std::vector<std::uint32_t> color_bgra;
+        if (!read_bitmap_bgra(screen_dc, ii.hbmColor, src_w, src_h, color_bgra)) {
+          return false;
+        }
+
+        std::vector<std::uint32_t> mask_bgra;
+        if (ii.hbmMask != nullptr) {
+          BITMAP bm_mask {};
+          if (GetObjectW(ii.hbmMask, sizeof(BITMAP), &bm_mask) != 0 &&
+              bm_mask.bmWidth == src_w && std::abs(bm_mask.bmHeight) >= src_h) {
+            const int mask_h = std::abs(bm_mask.bmHeight);
+            std::vector<std::uint32_t> full_mask;
+            if (read_bitmap_bgra(screen_dc, ii.hbmMask, src_w, mask_h, full_mask)) {
+              full_mask.resize(static_cast<std::size_t>(src_w) * static_cast<std::size_t>(src_h));
+              mask_bgra = std::move(full_mask);
+            }
+          }
+        }
+
+        rgba = convert_color_bgra_to_rgba(src_w, src_h, color_bgra, mask_bgra);
+      } else if (ii.hbmMask != nullptr) {
+        BITMAP bm_mask {};
+        if (GetObjectW(ii.hbmMask, sizeof(BITMAP), &bm_mask) == 0 ||
+            bm_mask.bmWidth <= 0 || bm_mask.bmHeight == 0) {
+          return false;
+        }
+        src_w = bm_mask.bmWidth;
+        const int full_h = std::abs(bm_mask.bmHeight);
+        if (full_h < 2 || (full_h % 2) != 0) {
+          return false;
+        }
+        src_h = full_h / 2;
+
+        std::vector<std::uint32_t> mask_bgra;
+        if (!read_bitmap_bgra(screen_dc, ii.hbmMask, src_w, full_h, mask_bgra)) {
+          return false;
+        }
+
+        const std::size_t half_pixels = static_cast<std::size_t>(src_w) * static_cast<std::size_t>(src_h);
+        const std::span<const std::uint32_t> and_span(mask_bgra.data(), half_pixels);
+        const std::span<const std::uint32_t> xor_span(mask_bgra.data() + half_pixels, half_pixels);
+        rgba = convert_monochrome_masks_to_rgba(src_w, src_h, and_span, xor_span);
+      } else {
+        return false;
+      }
+
+      if (rgba.size() != static_cast<std::size_t>(src_w) * static_cast<std::size_t>(src_h) * 4u) {
+        return false;
+      }
+
+      auto final_w = static_cast<std::uint16_t>(src_w);
+      auto final_h = static_cast<std::uint16_t>(src_h);
+      auto final_hx = static_cast<std::int16_t>(
+        std::clamp<long>(static_cast<long>(ii.xHotspot), 0L, static_cast<long>(src_w - 1))
+      );
+      auto final_hy = static_cast<std::int16_t>(
+        std::clamp<long>(static_cast<long>(ii.yHotspot), 0L, static_cast<long>(src_h - 1))
+      );
+
+      downscale_if_needed(final_w, final_h, final_hx, final_hy, rgba);
+
+      out.visible = true;
+      out.width = final_w;
+      out.height = final_h;
+      out.hotspot_x = final_hx;
+      out.hotspot_y = final_hy;
+      out.shape_hash = compute_shape_hash(final_w, final_h, final_hx, final_hy, rgba);
+      out.rgba = std::move(rgba);
+      return true;
+    }
+
+    class cursor_monitor_t {
+    public:
+      ~cursor_monitor_t() {
+        shutdown();
+      }
+
+      void acquire() {
+        std::lock_guard lifecycle_lk(lifecycle_mutex_);
+        std::unique_lock lk(mutex_);
+        ++active_sessions_;
+        force_refresh_ = true;
+        if (!worker_.joinable()) {
+          worker_stop_ = false;
+          worker_ = std::thread([this]() {
+            run();
+          });
+        }
+        cv_.notify_all();
+      }
+
+      void release() {
+        std::lock_guard lifecycle_lk(lifecycle_mutex_);
+        std::thread to_join;
+        {
+          std::unique_lock lk(mutex_);
+          if (active_sessions_ > 0) {
+            --active_sessions_;
+          }
+          if (active_sessions_ == 0 && worker_.joinable()) {
+            worker_stop_ = true;
+            to_join = std::move(worker_);
+          }
+          cv_.notify_all();
+        }
+        if (to_join.joinable()) {
+          to_join.join();
+        }
+      }
+
+      void request_immediate_capture() {
+        std::unique_lock lk(mutex_);
+        force_refresh_ = true;
+        cv_.notify_all();
+      }
+
+      std::shared_ptr<const cursor_image_t> wait_for_snapshot(
+        std::uint64_t min_sequence,
+        std::chrono::milliseconds timeout,
+        std::uint64_t *out_sequence
+      ) {
+        std::unique_lock lk(mutex_);
+        snapshot_cv_.wait_for(lk, timeout, [&]() {
+          return sequence_.load(std::memory_order_acquire) >= min_sequence || worker_stop_ || active_sessions_ == 0;
+        });
+        if (out_sequence) {
+          *out_sequence = sequence_.load(std::memory_order_acquire);
+        }
+        return latest_;
+      }
+
+      std::uint64_t current_sequence() const noexcept {
+        return sequence_.load(std::memory_order_acquire);
+      }
+
+      std::shared_ptr<const cursor_image_t> latest_snapshot() const {
+        std::lock_guard lk(mutex_);
+        return latest_;
+      }
+
+      void shutdown() {
+        std::lock_guard lifecycle_lk(lifecycle_mutex_);
+        std::thread to_join;
+        {
+          std::unique_lock lk(mutex_);
+          active_sessions_ = 0;
+          worker_stop_ = true;
+          if (worker_.joinable()) {
+            to_join = std::move(worker_);
+          }
+          cv_.notify_all();
+          snapshot_cv_.notify_all();
+        }
+        if (to_join.joinable()) {
+          to_join.join();
+        }
+      }
+
+    private:
+      void publish(std::shared_ptr<const cursor_image_t> snap) {
+        {
+          std::lock_guard lk(mutex_);
+          latest_ = std::move(snap);
+          sequence_.fetch_add(1u, std::memory_order_release);
+        }
+        snapshot_cv_.notify_all();
+      }
+
+      void run() {
+        platf::set_thread_name("velvet::cursor");
+
+        // Attach this dedicated worker thread to the active input desktop before initializing Magnification.
+        platf::syncThreadDesktop();
+
+        magnification_cursor_suppressor_t suppressor;
+        suppressor.set_hidden(true);
+
+        auto restore_guard = util::fail_guard([&suppressor]() {
+          suppressor.uninit();
+        });
+
+        HCURSOR last_hcursor = nullptr;
+        bool has_published = false;
+        bool last_visible = false;
+        auto last_extract_time = std::chrono::steady_clock::time_point {};
+
+        constexpr auto poll_interval = 16ms;
+        constexpr auto periodic_recheck_interval = 150ms;
+
+        while (true) {
+          bool do_force = false;
+          {
+            std::unique_lock lk(mutex_);
+            if (worker_stop_ || active_sessions_ == 0) {
+              break;
+            }
+            do_force = force_refresh_;
+            force_refresh_ = false;
+          }
+
+          CURSORINFO ci {};
+          ci.cbSize = sizeof(CURSORINFO);
+          BOOL got_info = GetCursorInfo(&ci);
+          if (!got_info) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_HANDLE) {
+              // Desktop transition (e.g. UAC prompt, lock screen, session reconnect):
+              // uninitialize Magnification, re-sync to input desktop, and re-apply cursor suppression.
+              suppressor.uninit();
+              if (platf::syncThreadDesktop() != nullptr) {
+                suppressor.set_hidden(true);
+                ci = {};
+                ci.cbSize = sizeof(CURSORINFO);
+                got_info = GetCursorInfo(&ci);
+              }
+            }
+          }
+
+          const auto now = std::chrono::steady_clock::now();
+          const bool visible = got_info && ((ci.flags & CURSOR_SHOWING) != 0) && (ci.hCursor != nullptr);
+
+          if (visible) {
+            const bool handle_changed = (ci.hCursor != last_hcursor);
+            const bool visibility_changed = !has_published || !last_visible;
+            const bool periodic_due = (now - last_extract_time) >= periodic_recheck_interval;
+
+            if (do_force || handle_changed || visibility_changed || periodic_due) {
+              auto snap = std::make_shared<cursor_image_t>();
+              if (extract_cursor_bitmap(ci.hCursor, *snap)) {
+                last_hcursor = ci.hCursor;
+                last_visible = true;
+                has_published = true;
+                last_extract_time = now;
+                publish(std::move(snap));
+              } else if (do_force && !has_published) {
+                // Avoid stalling wait_for_snapshot indefinitely if icon extraction transiently fails
+                auto empty_hidden = std::make_shared<cursor_image_t>();
+                empty_hidden->visible = false;
+                publish(std::move(empty_hidden));
+              }
+            }
+          } else {
+            if (do_force || !has_published || last_visible) {
+              last_hcursor = nullptr;
+              last_visible = false;
+              has_published = true;
+              auto hidden_snap = std::make_shared<cursor_image_t>();
+              hidden_snap->visible = false;
+              publish(std::move(hidden_snap));
+            }
+          }
+
+          std::unique_lock lk(mutex_);
+          if (worker_stop_ || active_sessions_ == 0) {
+            break;
+          }
+          if (!force_refresh_) {
+            cv_.wait_for(lk, poll_interval, [&]() {
+              return worker_stop_ || active_sessions_ == 0 || force_refresh_;
+            });
+          }
+        }
+      }
+
+      std::mutex lifecycle_mutex_;
+      mutable std::mutex mutex_;
+      std::condition_variable cv_;
+      std::condition_variable snapshot_cv_;
+      std::thread worker_;
+      std::size_t active_sessions_ = 0;
+      bool worker_stop_ = false;
+      bool force_refresh_ = false;
+      std::shared_ptr<const cursor_image_t> latest_;
+      std::atomic<std::uint64_t> sequence_ {0};
+    };
+
+    cursor_monitor_t &monitor() {
+      static cursor_monitor_t instance;
+      return instance;
+    }
+
+  }  // namespace
+
+  void restore_host_cursor_on_startup() {
+    // Run on a dedicated short-lived thread so SetThreadDesktop() never touches the caller's thread
+    // and Magnification init/uninit stay strictly on the same thread.
+    std::thread([]() {
+      platf::set_thread_name("velvet::cursor_restore");
+      platf::syncThreadDesktop();
+      magnification_cursor_suppressor_t suppressor;
+      if (suppressor.init()) {
+        suppressor.set_hidden(false);
+        suppressor.uninit();
+      }
+    }).join();
+  }
+
+  void acquire_local_cursor() {
+    monitor().acquire();
+  }
+
+  void release_local_cursor() {
+    monitor().release();
+  }
+
+  void request_immediate_capture() {
+    monitor().request_immediate_capture();
+  }
+
+  std::shared_ptr<const cursor_image_t> wait_for_snapshot(
+    std::uint64_t min_sequence,
+    std::chrono::milliseconds timeout,
+    std::uint64_t *out_sequence
+  ) {
+    return monitor().wait_for_snapshot(min_sequence, timeout, out_sequence);
+  }
+
+  std::uint64_t current_sequence() noexcept {
+    return monitor().current_sequence();
+  }
+
+  std::shared_ptr<const cursor_image_t> latest_snapshot() {
+    return monitor().latest_snapshot();
+  }
+
+  void shutdown() {
+    monitor().shutdown();
+  }
+
+#else
+
+  void restore_host_cursor_on_startup() {}
+
+  void acquire_local_cursor() {}
+
+  void release_local_cursor() {}
+
+  void request_immediate_capture() {}
+
+  std::shared_ptr<const cursor_image_t> wait_for_snapshot(
+    std::uint64_t,
+    std::chrono::milliseconds,
+    std::uint64_t *out_sequence
+  ) {
+    if (out_sequence) {
+      *out_sequence = 0;
+    }
+    return nullptr;
+  }
+
+  std::uint64_t current_sequence() noexcept {
+    return 0;
+  }
+
+  std::shared_ptr<const cursor_image_t> latest_snapshot() {
+    return nullptr;
+  }
+
+  void shutdown() {}
+
+#endif
+
+}  // namespace velvet_cursor

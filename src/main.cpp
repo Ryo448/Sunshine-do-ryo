@@ -41,6 +41,7 @@
 #include "process.h"
 #include "system_tray.h"
 #include "upnp.h"
+#include "velvet_cursor.h"
 #include "video.h"
 
 using namespace std::literals;
@@ -298,6 +299,13 @@ int main(int argc, char *argv[]) {
 
   // Wait as long as possible to terminate Sunshine.exe during logoff/shutdown
   SetProcessShutdownParameters(0x100, SHUTDOWN_NORETRY);
+
+  // Restore host cursor visibility on startup in case a prior Duo Sunshine process was terminated
+  // abruptly while Velvet local cursor mode was suppressing the system cursor.
+  velvet_cursor::restore_host_cursor_on_startup();
+  auto velvet_cursor_shutdown_guard = util::fail_guard([]() {
+    velvet_cursor::shutdown();
+  });
 
   // We must create a hidden window to receive shutdown notifications since we load gdi32.dll
   std::promise<HWND> session_monitor_hwnd_promise;
