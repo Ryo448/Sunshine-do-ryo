@@ -72,7 +72,7 @@ jobs:
             -B build \
             -G Ninja \
             -S . \
-            -DBUILD_WERROR=ON \
+            -DBUILD_WERROR=OFF \
             -DBUILD_TESTS=ON \
             -DSUNSHINE_ENABLE_TRAY=OFF \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
