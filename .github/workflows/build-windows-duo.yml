@@ -67,6 +67,7 @@ jobs:
         run: |
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
           export PATH="$PATH:$NODEJS_PATH"
+          export BUILD_VERSION="$(date -u +'%Y.%-m%d').$((10#$(date -u +'%H%M%S')))"
 
           cmake \
             -B build \
@@ -81,7 +82,7 @@ jobs:
             -DSUNSHINE_PUBLISHER_WEBSITE="https://www.black-seraph.com" \
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/DuoStream/Duo/issues"
 
-          ninja -C build sunshine test_sunshine
+          ninja -C build sunshine web-ui test_sunshine
 
       - name: Check Windows linkage
         shell: msys2 {0}
@@ -114,10 +115,11 @@ jobs:
         run: |
           mkdir -p artifacts
           cp build/sunshine.exe artifacts/sunshine.exe
+          cp -r build/assets artifacts/assets
 
       - name: Upload Sunshine Duo Binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sunshine-duo-windows-amd64
-          path: artifacts/sunshine.exe
+          path: artifacts
           if-no-files-found: error
