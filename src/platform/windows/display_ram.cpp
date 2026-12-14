@@ -178,21 +178,24 @@ namespace platf::dxgi {
     ID3D11Resource *iddTexture = NULL;
     capture_e result = dup.iddblt(device.get(), &iddTexture);
     if (result == capture_e::ok) {
-      // We haven't determined the capture format yet
-      if (capture_format == DXGI_FORMAT_UNKNOWN) {
-        // Query the ID3D11Texture2D interface of the resource
-        ID3D11Texture2D *iddTexture2D = nullptr;
-        HRESULT hr = iddTexture->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&iddTexture2D));
-        if (SUCCEEDED(hr)) {
-          // Get the texture description
-          D3D11_TEXTURE2D_DESC desc;
-          iddTexture2D->GetDesc(&desc);
+      // Query texture description unconditionally to verify format and prevent CopyResource size mismatches
+      ID3D11Texture2D *iddTexture2D = nullptr;
+      HRESULT hr = iddTexture->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&iddTexture2D));
+      if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC desc;
+        iddTexture2D->GetDesc(&desc);
+        iddTexture2D->Release();
 
-          // And set the capture format
+        if (capture_format == DXGI_FORMAT_UNKNOWN) {
           capture_format = desc.Format;
+        }
 
-          // Reduce the reference counter
-          iddTexture2D->Release();
+        if (desc.Width != static_cast<UINT>(width) ||
+            desc.Height != static_cast<UINT>(height) ||
+            desc.Format != capture_format) {
+          BOOST_LOG(info) << "Duo texture mismatch (" << desc.Width << "x" << desc.Height << " vs " << width << "x" << height << "), reinitializing capture";
+          dup.resumeSwapChain();
+          return capture_e::reinit;
         }
       }
 

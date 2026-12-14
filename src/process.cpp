@@ -181,10 +181,14 @@ namespace proc {
     // Puzzle together the current session's shared buffer name
     DWORD sessionId = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
-    std::string sharedBufferName = "Global\\RdpIddCaptureBuffer" + std::to_string(sessionId);
+    std::string sharedBufferName = "Global\\DuoIdd" + std::to_string(sessionId);
 
     // Open the shared buffer
     HANDLE sharedBufferHandle = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, sharedBufferName.c_str());
+    if (sharedBufferHandle == NULL) {
+      std::string fallbackName = "Global\\RdpIddCaptureBuffer" + std::to_string(sessionId);
+      sharedBufferHandle = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, fallbackName.c_str());
+    }
 
     // We managed to open the shared buffer handle
     if (sharedBufferHandle != NULL)
@@ -195,12 +199,21 @@ namespace proc {
       // We managed to map the shared buffer
       if (sharedBuffer != NULL)
       {
+        UINT targetWidth = launch_session->width;
+        UINT targetHeight = launch_session->height;
+        if (!platf::dxgi::get_duo_manual_resolution(targetWidth, targetHeight) &&
+            config::video.dd.resolution_option == config::video_t::dd_t::resolution_option_e::disabled &&
+            sharedBuffer->Mode.Width > 0 && sharedBuffer->Mode.Height > 0) {
+          targetWidth = sharedBuffer->Mode.Width;
+          targetHeight = sharedBuffer->Mode.Height;
+        }
+
         // We need to adjust the mode
-        if (sharedBuffer->Mode.Width != launch_session->width || sharedBuffer->Mode.Height != launch_session->height || sharedBuffer->Mode.RefreshRate != launch_session->fps || (sharedBuffer->Mode.IsHDRSupported && sharedBuffer->Mode.HDR != launch_session->enable_hdr))
+        if (sharedBuffer->Mode.Width != targetWidth || sharedBuffer->Mode.Height != targetHeight || sharedBuffer->Mode.RefreshRate != launch_session->fps || (sharedBuffer->Mode.IsHDRSupported && sharedBuffer->Mode.HDR != launch_session->enable_hdr))
         {
           // Copy over the parameters
-          sharedBuffer->Mode.Width = launch_session->width;
-          sharedBuffer->Mode.Height = launch_session->height;
+          sharedBuffer->Mode.Width = targetWidth;
+          sharedBuffer->Mode.Height = targetHeight;
           sharedBuffer->Mode.RefreshRate = launch_session->fps;
           sharedBuffer->Mode.HDR = sharedBuffer->Mode.IsHDRSupported && launch_session->enable_hdr;
 

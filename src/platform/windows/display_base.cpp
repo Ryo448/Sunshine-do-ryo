@@ -3,6 +3,9 @@
  * @brief Definitions for the Windows display base code.
  */
 // standard includes
+#include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cmath>
 #include <thread>
 
@@ -58,6 +61,47 @@ namespace platf::dxgi {
       }
     }
     return scale;
+  }
+
+  bool get_duo_manual_resolution(UINT &out_width, UINT &out_height) {
+    if (config::video.dd.resolution_option != config::video_t::dd_t::resolution_option_e::manual) {
+      return false;
+    }
+
+    const auto &raw = config::video.dd.manual_resolution;
+    auto trim = [](std::string_view sv) {
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+      }
+      return sv;
+    };
+
+    const auto cleaned = trim(raw);
+    const auto sep = cleaned.find_first_of("xX");
+    if (sep == std::string_view::npos) {
+      return false;
+    }
+
+    const auto w_sv = trim(cleaned.substr(0, sep));
+    const auto h_sv = trim(cleaned.substr(sep + 1));
+    UINT w = 0;
+    UINT h = 0;
+    const auto [w_ptr, w_ec] = std::from_chars(w_sv.data(), w_sv.data() + w_sv.size(), w);
+    const auto [h_ptr, h_ec] = std::from_chars(h_sv.data(), h_sv.data() + h_sv.size(), h);
+    if (w_ec != std::errc {} || h_ec != std::errc {} || w_ptr != w_sv.data() + w_sv.size() || h_ptr != h_sv.data() + h_sv.size()) {
+      return false;
+    }
+
+    if (w < 320 || w > 15360 || h < 200 || h > 8640) {
+      return false;
+    }
+
+    out_width = w;
+    out_height = h;
+    return true;
   }
 
   void duplication_t::map_shared_buffer(ID3D11Device *baseDevice) {
@@ -292,13 +336,37 @@ namespace platf::dxgi {
     }
   }
 
+  bool duplication_t::get_texture_dimensions(UINT &out_width, UINT &out_height) const {
+    if (frameBufferTexture == NULL) {
+      return false;
+    }
+
+    D3D11_TEXTURE2D_DESC desc {};
+    frameBufferTexture->GetDesc(&desc);
+    out_width = desc.Width;
+    out_height = desc.Height;
+    return true;
+  }
+
   void duplication_t::changeMode(const ::video::config_t &config) {
+    UINT targetWidth = config.width;
+    UINT targetHeight = config.height;
+
+    if (get_duo_manual_resolution(targetWidth, targetHeight)) {
+      BOOST_LOG(info) << "Using manual Duo display resolution " << targetWidth << "x" << targetHeight << " (stream resolution: " << config.width << "x" << config.height << ")";
+    } else if (config::video.dd.resolution_option == config::video_t::dd_t::resolution_option_e::disabled &&
+               sharedBuffer != NULL && sharedBuffer->Mode.Width > 0 && sharedBuffer->Mode.Height > 0) {
+      targetWidth = sharedBuffer->Mode.Width;
+      targetHeight = sharedBuffer->Mode.Height;
+      BOOST_LOG(info) << "Preserving Duo display resolution " << targetWidth << "x" << targetHeight << " (stream resolution: " << config.width << "x" << config.height << ")";
+    }
+
     // Log the call
-    BOOST_LOG(info) << "Requesting mode change to " << config.width << "x" << config.height << "@" << config.framerate << " using the " << (config.dynamicRange != 0 ? "HDR" : "SDR") << " colorspace";
+    BOOST_LOG(info) << "Requesting mode change to " << targetWidth << "x" << targetHeight << "@" << config.framerate << " using the " << (config.dynamicRange != 0 ? "HDR" : "SDR") << " colorspace";
 
     // Set the mode parameters
-    mode.Width = config.width;
-    mode.Height = config.height;
+    mode.Width = targetWidth;
+    mode.Height = targetHeight;
     mode.RefreshRate = config.framerate;
     mode.HDR = config.dynamicRange != 0;
   }
@@ -617,6 +685,27 @@ namespace platf::dxgi {
     if (!output) {
       BOOST_LOG(error) << "Failed to locate an output device, restarting sunshine"sv;
       return -1;
+    }
+
+    // Ensure capture dimensions match the actual shared DuoIdd framebuffer texture
+    // instead of relying on rounded DPI scale multiplication.
+    UINT texW = 0;
+    UINT texH = 0;
+    if (dup.get_texture_dimensions(texW, texH) && texW > 0 && texH > 0) {
+      width = static_cast<int>(texW);
+      height = static_cast<int>(texH);
+      if (display_rotation == DXGI_MODE_ROTATION_ROTATE90 ||
+          display_rotation == DXGI_MODE_ROTATION_ROTATE270) {
+        width_before_rotation = height;
+        height_before_rotation = width;
+      } else {
+        width_before_rotation = width;
+        height_before_rotation = height;
+      }
+      if (GetSystemMetrics(SM_CMONITORS) <= 1 && offset_x == 0 && offset_y == 0) {
+        env_width = width;
+        env_height = height;
+      }
     }
 
     D3D_FEATURE_LEVEL featureLevels[] {

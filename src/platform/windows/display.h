@@ -19,6 +19,7 @@
 
 namespace platf::dxgi {
   float GetPrimaryMonitorScale(PRECT desktopRectangle);
+  bool get_duo_manual_resolution(UINT &out_width, UINT &out_height);
 
   /// <summary>
   /// A monitor mode.
@@ -254,6 +255,7 @@ namespace platf::dxgi {
     bool test(ID3D11Device* baseDevice);
     void reset();
     void changeMode(const ::video::config_t &config);
+    bool get_texture_dimensions(UINT &out_width, UINT &out_height) const;
   };
 
   class display_base_t: public display_t {
