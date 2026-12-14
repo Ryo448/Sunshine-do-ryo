@@ -14,6 +14,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -25,6 +27,7 @@
 
 #ifdef _WIN32
   #include <Windows.h>
+  #include <wtsapi32.h>
   #include "platform/windows/misc.h"
 #endif
 
@@ -288,25 +291,6 @@ namespace velvet_cursor {
       return true;
     }
 
-    constexpr std::array<UINT, 16> kSystemCursorIds = {
-      32512u,  // OCR_NORMAL
-      32513u,  // OCR_IBEAM
-      32514u,  // OCR_WAIT
-      32515u,  // OCR_CROSS
-      32516u,  // OCR_UP
-      32642u,  // OCR_SIZENWSE
-      32643u,  // OCR_SIZENESW
-      32644u,  // OCR_SIZEWE
-      32645u,  // OCR_SIZENS
-      32646u,  // OCR_SIZEALL
-      32648u,  // OCR_NO
-      32649u,  // OCR_HAND
-      32650u,  // OCR_APPSTARTING
-      32651u,  // OCR_HELP
-      32671u,  // OCR_PIN
-      32672u,  // OCR_PERSON
-    };
-
     HCURSOR create_transparent_cursor() {
       constexpr int cw = 32;
       constexpr int ch = 32;
@@ -318,13 +302,139 @@ namespace velvet_cursor {
       return CreateCursor(GetModuleHandleW(nullptr), 0, 0, cw, ch, and_mask.data(), xor_mask.data());
     }
 
-    bool has_any_visible_alpha(const cursor_image_t &img) {
-      for (std::size_t i = 3; i < img.rgba.size(); i += 4) {
-        if (img.rgba[i] != 0u) {
-          return true;
+    /**
+     * @brief Temporarily impersonates the active session's interactive user when running as SYSTEM.
+     */
+    class session_user_impersonation_t {
+    public:
+      session_user_impersonation_t() {
+        DWORD session_id = 0xFFFFFFFFu;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id) || session_id == 0u || session_id == 0xFFFFFFFFu) {
+          return;
+        }
+        if (!WTSQueryUserToken(session_id, &token_)) {
+          token_ = nullptr;
+          return;
+        }
+        if (!ImpersonateLoggedOnUser(token_)) {
+          CloseHandle(token_);
+          token_ = nullptr;
+          return;
+        }
+        impersonated_ = true;
+      }
+
+      session_user_impersonation_t(const session_user_impersonation_t &) = delete;
+      session_user_impersonation_t &operator=(const session_user_impersonation_t &) = delete;
+
+      ~session_user_impersonation_t() {
+        if (impersonated_) {
+          RevertToSelf();
+        }
+        if (token_) {
+          CloseHandle(token_);
+          token_ = nullptr;
         }
       }
-      return false;
+
+    private:
+      HANDLE token_ = nullptr;
+      bool impersonated_ = false;
+    };
+
+    /**
+     * @brief Restores system cursors for the session user, including custom .cur/.ani schemes in HKCU.
+     */
+    void restore_session_user_cursors() {
+      session_user_impersonation_t impersonation;
+
+      if (!SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0)) {
+        BOOST_LOG(warning) << "Velvet cursor: SystemParametersInfoW(SPI_SETCURSORS) failed [0x"sv
+                           << util::hex(GetLastError()).to_string_view() << ']';
+      }
+
+      HKEY hkcu = nullptr;
+      if (RegOpenCurrentUser(KEY_READ, &hkcu) != ERROR_SUCCESS || !hkcu) {
+        return;
+      }
+      auto close_hkcu = util::fail_guard([hkcu]() {
+        RegCloseKey(hkcu);
+      });
+
+      HKEY cursors_key = nullptr;
+      if (RegOpenKeyExW(hkcu, L"Control Panel\\Cursors", 0, KEY_READ, &cursors_key) != ERROR_SUCCESS || !cursors_key) {
+        return;
+      }
+      auto close_cursors_key = util::fail_guard([cursors_key]() {
+        RegCloseKey(cursors_key);
+      });
+
+      int desired_size = 0;
+      DWORD base_size = 0;
+      DWORD base_type = 0;
+      DWORD base_bytes = sizeof(base_size);
+      if (RegQueryValueExW(cursors_key, L"CursorBaseSize", nullptr, &base_type, reinterpret_cast<LPBYTE>(&base_size), &base_bytes) == ERROR_SUCCESS &&
+          base_type == REG_DWORD &&
+          base_size >= 16u &&
+          base_size <= 256u) {
+        desired_size = static_cast<int>(base_size);
+      }
+
+      for (const auto &entry : kSystemCursorMappings) {
+        std::wstring value_name(entry.reg_value);
+        DWORD val_type = 0;
+        DWORD val_bytes = 0;
+        const LONG size_status = RegQueryValueExW(cursors_key, value_name.c_str(), nullptr, &val_type, nullptr, &val_bytes);
+        if (size_status != ERROR_SUCCESS || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || val_bytes <= sizeof(wchar_t)) {
+          continue;
+        }
+
+        std::wstring raw_path(val_bytes / sizeof(wchar_t), L'\0');
+        DWORD read_bytes = val_bytes;
+        if (RegQueryValueExW(cursors_key, value_name.c_str(), nullptr, &val_type, reinterpret_cast<LPBYTE>(raw_path.data()), &read_bytes) != ERROR_SUCCESS) {
+          continue;
+        }
+        const auto nul_pos = raw_path.find(L'\0');
+        if (nul_pos != std::wstring::npos) {
+          raw_path.resize(nul_pos);
+        }
+        if (raw_path.empty()) {
+          continue;
+        }
+
+        std::wstring expanded_path = raw_path;
+        const DWORD needed = ExpandEnvironmentStringsW(raw_path.c_str(), nullptr, 0);
+        if (needed > 0) {
+          std::wstring buf(needed, L'\0');
+          const DWORD written = ExpandEnvironmentStringsW(raw_path.c_str(), buf.data(), needed);
+          if (written > 0 && written <= needed) {
+            buf.resize(written - 1);
+            expanded_path = std::move(buf);
+          }
+        }
+        if (expanded_path.empty()) {
+          continue;
+        }
+
+        HCURSOR loaded = nullptr;
+        if (desired_size > 0) {
+          loaded = static_cast<HCURSOR>(
+            LoadImageW(nullptr, expanded_path.c_str(), IMAGE_CURSOR, desired_size, desired_size, LR_LOADFROMFILE)
+          );
+        }
+        if (!loaded) {
+          loaded = static_cast<HCURSOR>(
+            LoadImageW(nullptr, expanded_path.c_str(), IMAGE_CURSOR, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+          );
+        }
+        if (!loaded) {
+          continue;
+        }
+
+        if (!SetSystemCursor(loaded, entry.ocr_id)) {
+          DestroyCursor(loaded);
+        }
+      }
     }
 
     /**
@@ -342,14 +452,14 @@ namespace velvet_cursor {
           return true;
         }
 
-        // Recover default cursors first if a previous process crashed while blanked.
+        // Recover session user's cursors first if a previous process crashed while blanked.
         if (auto probe_handle = static_cast<HCURSOR>(LoadImageW(nullptr, MAKEINTRESOURCEW(32512u), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE))) {
           cursor_image_t probe_img;
           if (!extract_cursor_bitmap(probe_handle, probe_img) || !has_any_visible_alpha(probe_img)) {
-            SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+            restore_session_user_cursors();
           }
         } else {
-          SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+          restore_session_user_cursors();
         }
 
         cached_cursors_.clear();
@@ -361,9 +471,10 @@ namespace velvet_cursor {
         };
 
         std::vector<cached_entry_t> entries;
-        entries.reserve(kSystemCursorIds.size());
+        entries.reserve(kSystemCursorMappings.size());
 
-        for (UINT id : kSystemCursorIds) {
+        for (const auto &mapping : kSystemCursorMappings) {
+          const UINT id = mapping.ocr_id;
           HCURSOR pre_handle = static_cast<HCURSOR>(
             LoadImageW(nullptr, MAKEINTRESOURCEW(id), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE)
           );
@@ -400,6 +511,68 @@ namespace velvet_cursor {
         return applied_;
       }
 
+      /**
+       * @brief Detects if Windows or the interactive user replaced system cursors while blanked,
+       *        updating cached bitmaps and re-blanking modified slots on the fly.
+       */
+      bool refresh_if_system_cursors_changed(HCURSOR active_hcursor) {
+        if (!applied_) {
+          return false;
+        }
+
+        bool changed = false;
+        if (auto normal_handle = static_cast<HCURSOR>(LoadImageW(nullptr, MAKEINTRESOURCEW(32512u), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE))) {
+          cursor_image_t probe_img;
+          if (extract_cursor_bitmap(normal_handle, probe_img) && has_any_visible_alpha(probe_img)) {
+            changed = true;
+          }
+        }
+        if (!changed && active_hcursor && cached_cursors_.find(active_hcursor) != cached_cursors_.end()) {
+          cursor_image_t probe_img;
+          if (extract_cursor_bitmap(active_hcursor, probe_img) && has_any_visible_alpha(probe_img)) {
+            changed = true;
+          }
+        }
+        if (!changed) {
+          return false;
+        }
+
+        bool updated = false;
+        for (const auto &mapping : kSystemCursorMappings) {
+          const UINT id = mapping.ocr_id;
+          HCURSOR cur_handle = static_cast<HCURSOR>(
+            LoadImageW(nullptr, MAKEINTRESOURCEW(id), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE)
+          );
+          if (!cur_handle) {
+            continue;
+          }
+          auto snap = std::make_shared<cursor_image_t>();
+          if (!extract_cursor_bitmap(cur_handle, *snap) || !has_any_visible_alpha(*snap)) {
+            continue;
+          }
+
+          cached_cursors_[cur_handle] = snap;
+          HCURSOR blank = create_transparent_cursor();
+          if (!blank) {
+            continue;
+          }
+          if (!SetSystemCursor(blank, id)) {
+            DestroyCursor(blank);
+            continue;
+          }
+          updated = true;
+
+          HCURSOR post_handle = static_cast<HCURSOR>(
+            LoadImageW(nullptr, MAKEINTRESOURCEW(id), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE)
+          );
+          if (post_handle && post_handle != cur_handle) {
+            cached_cursors_[post_handle] = snap;
+          }
+        }
+
+        return updated;
+      }
+
       std::shared_ptr<const cursor_image_t> find_cached(HCURSOR hcursor) const {
         if (!hcursor) {
           return nullptr;
@@ -415,10 +588,7 @@ namespace velvet_cursor {
         if (!applied_) {
           return;
         }
-        if (!SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0)) {
-          BOOST_LOG(warning) << "Velvet cursor: SystemParametersInfoW(SPI_SETCURSORS) failed [0x"sv
-                             << util::hex(GetLastError()).to_string_view() << ']';
-        }
+        restore_session_user_cursors();
         cached_cursors_.clear();
         applied_ = false;
       }
@@ -589,6 +759,13 @@ namespace velvet_cursor {
             const bool visibility_changed = !has_published || !last_visible;
             const bool periodic_due = (now - last_extract_time) >= periodic_recheck_interval;
 
+            if (do_force || handle_changed || visibility_changed || periodic_due) {
+              if (blanker.refresh_if_system_cursors_changed(ci.hCursor)) {
+                do_force = true;
+                suppressor.refresh_hidden();
+              }
+            }
+
             if (auto cached = blanker.find_cached(ci.hCursor)) {
               if (handle_changed && last_hcursor != nullptr && !blanker.find_cached(last_hcursor)) {
                 suppressor.refresh_hidden();
@@ -599,6 +776,8 @@ namespace velvet_cursor {
                 has_published = true;
                 last_extract_time = now;
                 publish(std::move(cached));
+              } else if (periodic_due) {
+                last_extract_time = now;
               }
             } else if (do_force || handle_changed || visibility_changed || periodic_due) {
               if (handle_changed) {
@@ -666,7 +845,7 @@ namespace velvet_cursor {
     std::thread([]() {
       platf::set_thread_name("velvet::cursor_restore");
       platf::syncThreadDesktop();
-      SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+      restore_session_user_cursors();
       magnification_cursor_suppressor_t suppressor;
       if (suppressor.init()) {
         suppressor.set_hidden(false);

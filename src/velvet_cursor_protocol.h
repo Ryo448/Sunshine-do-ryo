@@ -108,6 +108,48 @@ namespace velvet_cursor {
   };
 
   /**
+   * @brief Mapping between a Windows `OCR_*` system cursor ID and its `HKCU\Control Panel\Cursors` value name.
+   */
+  struct system_cursor_mapping_t {
+    std::uint32_t ocr_id;
+    std::wstring_view reg_value;
+  };
+
+  /**
+   * @brief Standard Windows system cursor IDs paired with their per-user `Control Panel\Cursors` registry names.
+   */
+  inline constexpr std::array<system_cursor_mapping_t, 16> kSystemCursorMappings {{
+    {32512u, L"Arrow"},
+    {32513u, L"IBeam"},
+    {32514u, L"Wait"},
+    {32515u, L"Crosshair"},
+    {32516u, L"UpArrow"},
+    {32642u, L"SizeNWSE"},
+    {32643u, L"SizeNESW"},
+    {32644u, L"SizeWE"},
+    {32645u, L"SizeNS"},
+    {32646u, L"SizeAll"},
+    {32648u, L"No"},
+    {32649u, L"Hand"},
+    {32650u, L"AppStarting"},
+    {32651u, L"Help"},
+    {32671u, L"Pin"},
+    {32672u, L"Person"},
+  }};
+
+  /**
+   * @brief Return true when an RGBA8888 cursor image contains at least one pixel with non-zero alpha.
+   */
+  inline bool has_any_visible_alpha(const cursor_image_t &img) noexcept {
+    for (std::size_t i = 3; i < img.rgba.size(); i += 4) {
+      if (img.rgba[i] != 0u) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * @brief Check whether a client advertised Velvet local cursor support during RTSP ANNOUNCE.
    */
   inline bool client_supports_local_cursor(std::uint32_t ml_feature_flags) noexcept {

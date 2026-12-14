@@ -250,3 +250,24 @@ TEST(VelvetCursorProtocol, SessionDeduplicationAndVisibilityCaching) {
   EXPECT_EQ((*p4)[0], velvet_cursor::flag_visible | velvet_cursor::flag_has_image);
   EXPECT_EQ(p4->size(), velvet_cursor::shape_header_bytes + 16u);
 }
+
+TEST(VelvetCursorProtocol, SystemCursorMappingsAndVisibleAlphaDetection) {
+  EXPECT_EQ(velvet_cursor::kSystemCursorMappings.size(), 16u);
+  EXPECT_EQ(velvet_cursor::kSystemCursorMappings[0].ocr_id, 32512u);
+  EXPECT_EQ(velvet_cursor::kSystemCursorMappings[0].reg_value, L"Arrow");
+  EXPECT_EQ(velvet_cursor::kSystemCursorMappings[11].ocr_id, 32649u);
+  EXPECT_EQ(velvet_cursor::kSystemCursorMappings[11].reg_value, L"Hand");
+  EXPECT_EQ(velvet_cursor::kSystemCursorMappings[15].ocr_id, 32672u);
+  EXPECT_EQ(velvet_cursor::kSystemCursorMappings[15].reg_value, L"Person");
+
+  velvet_cursor::cursor_image_t transparent {};
+  transparent.visible = true;
+  transparent.width = 2;
+  transparent.height = 2;
+  transparent.rgba.assign(16, 0x00u);
+  EXPECT_FALSE(velvet_cursor::has_any_visible_alpha(transparent));
+
+  velvet_cursor::cursor_image_t visible_cursor = transparent;
+  visible_cursor.rgba[7] = 0x01u;
+  EXPECT_TRUE(velvet_cursor::has_any_visible_alpha(visible_cursor));
+}
