@@ -56,9 +56,12 @@ jobs:
       - name: Configure and Build Sunshine
         env:
           MSYS2_PATH_TYPE: inherit
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          COMMIT: ${{ github.sha }}
         run: |
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
           export PATH="$PATH:$NODEJS_PATH"
+          export BUILD_VERSION="$(date -u +'%Y.%-m%d').$((10#$(date -u +'%H%M%S')))"
 
           mkdir -p build
           cmake \
@@ -72,7 +75,7 @@ jobs:
             -DSUNSHINE_PUBLISHER_NAME="LizardByte" \
             -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev" \
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://app.lizardbyte.dev/support"
-          ninja -C build sunshine test_sunshine
+          ninja -C build sunshine web-ui test_sunshine
 
       - name: Run Velvet Local Cursor and Protocol Tests
         working-directory: build/tests
@@ -81,9 +84,15 @@ jobs:
           --gtest_color=yes
           --gtest_filter="CursorShapeTest.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*"
 
+      - name: Stage Artifact
+        run: |
+          mkdir -p artifacts
+          cp build/sunshine.exe artifacts/sunshine.exe
+          cp -r build/assets artifacts/assets
+
       - name: Upload Windows Binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sunshine-windows-amd64
-          path: build/sunshine.exe
+          path: artifacts
           if-no-files-found: error
