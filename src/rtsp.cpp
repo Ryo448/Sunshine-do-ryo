@@ -32,6 +32,7 @@ extern "C" {
 #include "stream.h"
 #include "sync.h"
 #include "velvet_cursor_protocol.h"
+#include "velvet_multitouch.h"
 #include "video.h"
 
 namespace asio = boost::asio;
@@ -879,7 +880,8 @@ namespace rtsp_stream {
     // Tell the client about our supported features. The microphone is offered only when there is a Duo
     // session waiting to receive one, so that a client is never handed audio this host has nowhere to take.
     const auto microphone_feature = duomic::available() ? duomic::host_feature : 0U;
-    ss << "a=x-ss-general.featureFlags:" << ((uint32_t) platf::get_capabilities() | microphone_feature | velvet_cursor::host_feature) << std::endl;
+    const auto atomic_touch_feature = platf::supports_atomic_touch_frames() ? velvet_multitouch::host_feature : 0U;
+    ss << "a=x-ss-general.featureFlags:" << ((uint32_t) platf::get_capabilities() | microphone_feature | velvet_cursor::host_feature | atomic_touch_feature) << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

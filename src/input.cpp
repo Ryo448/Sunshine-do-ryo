@@ -35,6 +35,7 @@ extern "C" {
 #include "platform/common.h"
 #include "thread_pool.h"
 #include "utility.h"
+#include "velvet_multitouch.h"
 
 // Win32 WHEEL_DELTA constant
 #ifndef WHEEL_DELTA
@@ -318,6 +319,8 @@ namespace input {
     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
     std::mutex input_queue_lock;  ///< Input queue lock.
     bool input_task_scheduled {};  ///< Whether one worker task owns packet dispatch for this stream; guarded by input_queue_lock.
+    std::size_t queued_touch_frame_packets {};  ///< Number of Velvet multi-touch packets currently queued; guarded by input_queue_lock.
+    velvet_multitouch::session_state_t touch_frame_state;  ///< Deduplication and contact lifecycle state for Velvet multi-touch frames.
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout {};  ///< Mouse left button timeout.
 
@@ -424,6 +427,10 @@ namespace input {
   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+    input->touch_frame_state.reset();
+    platf::touch_frame_t cancel_frame {};
+    cancel_frame.cancel_all = true;
+    platf::touch_frame_update(input->client_context.get(), {}, cancel_frame);
 
     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
       auto &gamepad = input->gamepads[client_index];
@@ -725,6 +732,9 @@ namespace input {
         break;
       case SS_CONTROLLER_BATTERY_MAGIC:
         print((PSS_CONTROLLER_BATTERY_PACKET) payload);
+        break;
+      case velvet_multitouch::packet_magic:
+        BOOST_LOG(debug) << "--velvet multi-touch packet bytes ["sv << (util::endian::big(header->size) + sizeof(header->size)) << "]--"sv;
         break;
     }
   }
@@ -1421,15 +1431,21 @@ namespace input {
    * @param packet Touch or pen packet to normalize.
    * @return Normalized pointer data, or `std::nullopt` when input is disabled or dimensions are invalid.
    */
-  template<typename Packet>
-  std::optional<absolute_pointer_data_t> prepare_absolute_pointer_data(std::shared_ptr<input_t> &input, Packet packet) {
+  std::optional<absolute_pointer_data_t> prepare_normalized_pointer_values(
+    std::shared_ptr<input_t> &input,
+    float norm_x,
+    float norm_y,
+    std::uint16_t raw_rotation,
+    float area_major,
+    float area_minor
+  ) {
     if (!config::input.mouse) {
       return std::nullopt;
     }
 
     auto coords = client_to_touchport(
       input,
-      {from_clamped_netfloat(packet->x, 0.0f, 1.0f) * 65535.f, from_clamped_netfloat(packet->y, 0.0f, 1.0f) * 65535.f},
+      {std::clamp(norm_x, 0.0f, 1.0f) * 65535.f, std::clamp(norm_y, 0.0f, 1.0f) * 65535.f},
       {65535.f, 65535.f}
     );
     if (!coords) {
@@ -1441,19 +1457,91 @@ namespace input {
       return std::nullopt;
     }
 
-    auto rotation = util::endian::little(packet->rotation);
+    auto rotation = raw_rotation;
     if (rotation != LI_ROT_UNKNOWN) {
       rotation %= 360;
     }
 
     const auto contact_area = scale_client_contact_area(
-      {from_clamped_netfloat(packet->contactAreaMajor, 0.0f, 1.0f) * 65535.f,
-       from_clamped_netfloat(packet->contactAreaMinor, 0.0f, 1.0f) * 65535.f},
+      {std::clamp(area_major, 0.0f, 1.0f) * 65535.f,
+       std::clamp(area_minor, 0.0f, 1.0f) * 65535.f},
       rotation,
       {touch_port->width / 65535.f, touch_port->height / 65535.f}
     );
 
     return absolute_pointer_data_t {*touch_port, *coords, rotation, contact_area};
+  }
+
+  template<typename Packet>
+  std::optional<absolute_pointer_data_t> prepare_absolute_pointer_data(std::shared_ptr<input_t> &input, Packet packet) {
+    return prepare_normalized_pointer_values(
+      input,
+      from_clamped_netfloat(packet->x, 0.0f, 1.0f),
+      from_clamped_netfloat(packet->y, 0.0f, 1.0f),
+      util::endian::little(packet->rotation),
+      from_clamped_netfloat(packet->contactAreaMajor, 0.0f, 1.0f),
+      from_clamped_netfloat(packet->contactAreaMinor, 0.0f, 1.0f)
+    );
+  }
+
+  /**
+   * @brief Decode, filter, map, and submit an atomic Velvet multi-touch packet.
+   */
+  void passthrough_touch_frame(std::shared_ptr<input_t> &input, std::span<const std::uint8_t> packet_bytes) {
+    const auto frames = input->touch_frame_state.accept_packet(packet_bytes);
+    if (frames.empty()) {
+      return;
+    }
+
+    if (!config::input.mouse || !config::input.native_pen_touch) {
+      return;
+    }
+
+    for (const auto &decoded : frames) {
+      platf::touch_frame_t platf_frame;
+      platf_frame.cancel_all = (decoded.kind == velvet_multitouch::frame_kind_e::cancel_all);
+      platf_frame.sequence = decoded.sequence;
+      platf_frame.generation = decoded.generation;
+      platf_frame.timestamp_us = decoded.timestamp_us;
+
+      if (platf_frame.cancel_all) {
+        platf::touch_frame_update(input->client_context.get(), {}, platf_frame);
+        continue;
+      }
+
+      platf::touch_port_t frame_port {};
+      bool has_port = false;
+      platf_frame.contacts.reserve(decoded.contacts.size());
+      for (const auto &c : decoded.contacts) {
+        const auto pointer_data = prepare_normalized_pointer_values(
+          input,
+          c.x,
+          c.y,
+          c.rotation,
+          c.contact_area_major,
+          c.contact_area_minor
+        );
+        if (!pointer_data) {
+          return;
+        }
+        frame_port = pointer_data->touch_port;
+        has_port = true;
+        platf::touch_frame_contact_t contact {};
+        contact.pointer_id = c.pointer_id;
+        contact.state = c.state;
+        contact.rotation = pointer_data->rotation;
+        contact.x = pointer_data->coords.first;
+        contact.y = pointer_data->coords.second;
+        contact.pressure_or_distance = std::clamp(c.pressure_or_distance, 0.0f, 1.0f);
+        contact.contact_area_major = pointer_data->contact_area.first;
+        contact.contact_area_minor = pointer_data->contact_area.second;
+        platf_frame.contacts.push_back(contact);
+      }
+
+      if (has_port && !platf_frame.contacts.empty()) {
+        platf::touch_frame_update(input->client_context.get(), frame_port, platf_frame);
+      }
+    }
   }
 
   /**
@@ -1787,6 +1875,8 @@ namespace input {
         return validate_fixed_input_packet<SS_CONTROLLER_MOTION_PACKET>(packet, declared_size);
       case SS_CONTROLLER_BATTERY_MAGIC:
         return validate_fixed_input_packet<SS_CONTROLLER_BATTERY_PACKET>(packet, declared_size);
+      case velvet_multitouch::packet_magic:
+        return velvet_multitouch::validate_packet(packet, declared_size);
       default:
         return true;
     }
@@ -2127,6 +2217,9 @@ namespace input {
       entry = input->input_queue.front();
       payload = (PNV_INPUT_HEADER) entry.data();
       input->input_queue.pop_front();
+      if (util::endian::little(payload->magic) == velvet_multitouch::packet_magic && input->queued_touch_frame_packets > 0) {
+        --input->queued_touch_frame_packets;
+      }
 
       // Try to batch with remaining items on the queue
       auto i = input->input_queue.begin();
@@ -2203,6 +2296,9 @@ namespace input {
       case SS_CONTROLLER_BATTERY_MAGIC:
         passthrough(input, (PSS_CONTROLLER_BATTERY_PACKET) payload);
         break;
+      case velvet_multitouch::packet_magic:
+        passthrough_touch_frame(input, entry);
+        break;
     }
     return true;
   }
@@ -2251,9 +2347,28 @@ namespace input {
       return;
     }
 
+    const auto magic = util::endian::little(header.magic);
     bool schedule_task = false;
     {
       std::lock_guard lock {input->input_queue_lock};
+      if (magic == velvet_multitouch::packet_magic) {
+        const bool incoming_move_only = velvet_multitouch::is_move_only_packet(input_data);
+        while (input->queued_touch_frame_packets >= velvet_multitouch::max_queued_packets) {
+          const auto victim = std::ranges::find_if(input->input_queue, [](const auto &queued) {
+            return velvet_multitouch::is_move_only_packet(queued);
+          });
+          if (victim != input->input_queue.end()) {
+            input->input_queue.erase(victim);
+            --input->queued_touch_frame_packets;
+          } else {
+            break;
+          }
+        }
+        if (incoming_move_only && input->queued_touch_frame_packets >= velvet_multitouch::max_queued_packets) {
+          return;
+        }
+        ++input->queued_touch_frame_packets;
+      }
       input->input_queue.push_back(std::move(input_data));
       if (!input->input_task_scheduled) {
         input->input_task_scheduled = true;
@@ -2325,6 +2440,12 @@ namespace input {
     reset_mouse_buttons();
     reset_keyboard_keys();
     reset_gamepads(input);
+    if (input) {
+      input->touch_frame_state.reset();
+      platf::touch_frame_t cancel_frame {};
+      cancel_frame.cancel_all = true;
+      platf::touch_frame_update(input->client_context.get(), {}, cancel_frame);
+    }
   }
 
   /**
@@ -2455,6 +2576,10 @@ namespace input {
       terminate_gamepads();
       platf_input = std::move(input);
       gamepadMask.reset();
+    }
+
+    platf::client_input_t *client_context(const std::shared_ptr<input_t> &input) {
+      return input ? input->client_context.get() : nullptr;
     }
 
     int alloc_gamepad(std::shared_ptr<input_t> &input, std::uint8_t client_index, const platf::gamepad_arrival_t &metadata) {

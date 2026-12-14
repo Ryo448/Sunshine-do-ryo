@@ -41,6 +41,7 @@ extern "C" {
 #include "thread_safe.h"
 #include "utility.h"
 #include "velvet_cursor.h"
+#include "velvet_multitouch.h"
 
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
 constexpr int IDX_START_B = 1;  ///< Control-stream message index for the second stream-start packet.
@@ -2470,6 +2471,8 @@ namespace stream {
 
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
+      BOOST_LOG(info) << "Velvet Multi-Touch v1 client capability: "sv
+                      << ((static_cast<std::uint32_t>(session.config.mlFeatureFlags) & velvet_multitouch::client_feature) ? "enabled"sv : "legacy-fallback"sv);
 
       // Insert this session into the session list
       {
