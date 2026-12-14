@@ -434,4 +434,13 @@ namespace config {
    * @return Parsed configuration key-value entries.
    */
   config_map_t parse_config(const std::string_view &file_content);
+
+  /**
+   * @brief Hot-reload display-device resolution and refresh-rate options from parsed config entries.
+   *
+   * Missing keys reset to automatic client-driven defaults so saved toggles take effect on the next stream.
+   *
+   * @param vars Parsed configuration key-value entries.
+   */
+  void apply_dd_display_mode_vars(const config_map_t &vars);
 }  // namespace config

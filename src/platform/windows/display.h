@@ -4,6 +4,9 @@
  */
 #pragma once
 
+// standard includes
+#include <string_view>
+
 // platform includes
 #include <d3d11.h>
 #include <d3d11_4.h>
@@ -19,7 +22,10 @@
 
 namespace platf::dxgi {
   float GetPrimaryMonitorScale(PRECT desktopRectangle);
+  bool parse_duo_resolution(std::string_view raw, UINT &out_width, UINT &out_height);
+  bool parse_duo_refresh_rate(std::string_view raw, UINT &out_fps);
   bool get_duo_manual_resolution(UINT &out_width, UINT &out_height);
+  bool get_duo_manual_refresh_rate(UINT &out_fps);
 
   /// <summary>
   /// A monitor mode.

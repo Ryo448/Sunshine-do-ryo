@@ -208,13 +208,20 @@ namespace proc {
           targetHeight = sharedBuffer->Mode.Height;
         }
 
+        UINT targetRefreshRate = launch_session->fps;
+        if (!platf::dxgi::get_duo_manual_refresh_rate(targetRefreshRate) &&
+            config::video.dd.refresh_rate_option == config::video_t::dd_t::refresh_rate_option_e::disabled &&
+            sharedBuffer->Mode.RefreshRate > 0) {
+          targetRefreshRate = sharedBuffer->Mode.RefreshRate;
+        }
+
         // We need to adjust the mode
-        if (sharedBuffer->Mode.Width != targetWidth || sharedBuffer->Mode.Height != targetHeight || sharedBuffer->Mode.RefreshRate != launch_session->fps || (sharedBuffer->Mode.IsHDRSupported && sharedBuffer->Mode.HDR != launch_session->enable_hdr))
+        if (sharedBuffer->Mode.Width != targetWidth || sharedBuffer->Mode.Height != targetHeight || sharedBuffer->Mode.RefreshRate != targetRefreshRate || (sharedBuffer->Mode.IsHDRSupported && sharedBuffer->Mode.HDR != launch_session->enable_hdr))
         {
           // Copy over the parameters
           sharedBuffer->Mode.Width = targetWidth;
           sharedBuffer->Mode.Height = targetHeight;
-          sharedBuffer->Mode.RefreshRate = launch_session->fps;
+          sharedBuffer->Mode.RefreshRate = targetRefreshRate;
           sharedBuffer->Mode.HDR = sharedBuffer->Mode.IsHDRSupported && launch_session->enable_hdr;
 
           // Request a mode change

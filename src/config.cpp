@@ -1946,6 +1946,19 @@ namespace config {
   }
 #endif
 
+  void apply_dd_display_mode_vars(const config_map_t &vars) {
+    auto local_vars = vars;
+    video.dd.resolution_option = video_t::dd_t::resolution_option_e::automatic;
+    video.dd.manual_resolution.clear();
+    video.dd.refresh_rate_option = video_t::dd_t::refresh_rate_option_e::automatic;
+    video.dd.manual_refresh_rate.clear();
+
+    generic_f(local_vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);
+    string_f(local_vars, "dd_manual_resolution", video.dd.manual_resolution);
+    generic_f(local_vars, "dd_refresh_rate_option", video.dd.refresh_rate_option, dd::refresh_rate_option_from_view);
+    string_f(local_vars, "dd_manual_refresh_rate", video.dd.manual_refresh_rate);
+  }
+
   /**
    * @brief Parse serialized text into the corresponding runtime representation.
    */

@@ -63,12 +63,7 @@ namespace platf::dxgi {
     return scale;
   }
 
-  bool get_duo_manual_resolution(UINT &out_width, UINT &out_height) {
-    if (config::video.dd.resolution_option != config::video_t::dd_t::resolution_option_e::manual) {
-      return false;
-    }
-
-    const auto &raw = config::video.dd.manual_resolution;
+  bool parse_duo_resolution(std::string_view raw, UINT &out_width, UINT &out_height) {
     auto trim = [](std::string_view sv) {
       while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
         sv.remove_prefix(1);
@@ -102,6 +97,71 @@ namespace platf::dxgi {
     out_width = w;
     out_height = h;
     return true;
+  }
+
+  bool get_duo_manual_resolution(UINT &out_width, UINT &out_height) {
+    if (config::video.dd.resolution_option != config::video_t::dd_t::resolution_option_e::manual) {
+      return false;
+    }
+    return parse_duo_resolution(config::video.dd.manual_resolution, out_width, out_height);
+  }
+
+  bool parse_duo_refresh_rate(std::string_view raw, UINT &out_fps) {
+    auto trim = [](std::string_view sv) {
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+      }
+      return sv;
+    };
+
+    const auto cleaned = trim(raw);
+    if (cleaned.empty()) {
+      return false;
+    }
+
+    const auto dot = cleaned.find('.');
+    const auto int_sv = (dot == std::string_view::npos) ? cleaned : cleaned.substr(0, dot);
+    if (int_sv.empty()) {
+      return false;
+    }
+
+    UINT whole = 0;
+    const auto [ptr, ec] = std::from_chars(int_sv.data(), int_sv.data() + int_sv.size(), whole);
+    if (ec != std::errc {} || ptr != int_sv.data() + int_sv.size()) {
+      return false;
+    }
+
+    if (dot != std::string_view::npos) {
+      const auto frac_sv = cleaned.substr(dot + 1);
+      if (frac_sv.empty()) {
+        return false;
+      }
+      for (const char ch : frac_sv) {
+        if (ch < '0' || ch > '9') {
+          return false;
+        }
+      }
+      if (frac_sv.front() >= '5' && whole < 480) {
+        ++whole;
+      }
+    }
+
+    if (whole < 15 || whole > 480) {
+      return false;
+    }
+
+    out_fps = whole;
+    return true;
+  }
+
+  bool get_duo_manual_refresh_rate(UINT &out_fps) {
+    if (config::video.dd.refresh_rate_option != config::video_t::dd_t::refresh_rate_option_e::manual) {
+      return false;
+    }
+    return parse_duo_refresh_rate(config::video.dd.manual_refresh_rate, out_fps);
   }
 
   void duplication_t::map_shared_buffer(ID3D11Device *baseDevice) {
@@ -351,6 +411,7 @@ namespace platf::dxgi {
   void duplication_t::changeMode(const ::video::config_t &config) {
     UINT targetWidth = config.width;
     UINT targetHeight = config.height;
+    UINT targetRefreshRate = config.framerate;
 
     if (get_duo_manual_resolution(targetWidth, targetHeight)) {
       BOOST_LOG(info) << "Using manual Duo display resolution " << targetWidth << "x" << targetHeight << " (stream resolution: " << config.width << "x" << config.height << ")";
@@ -361,13 +422,21 @@ namespace platf::dxgi {
       BOOST_LOG(info) << "Preserving Duo display resolution " << targetWidth << "x" << targetHeight << " (stream resolution: " << config.width << "x" << config.height << ")";
     }
 
+    if (get_duo_manual_refresh_rate(targetRefreshRate)) {
+      BOOST_LOG(info) << "Using manual Duo display refresh rate " << targetRefreshRate << "Hz (stream fps: " << config.framerate << ")";
+    } else if (config::video.dd.refresh_rate_option == config::video_t::dd_t::refresh_rate_option_e::disabled &&
+               sharedBuffer != NULL && sharedBuffer->Mode.RefreshRate > 0) {
+      targetRefreshRate = sharedBuffer->Mode.RefreshRate;
+      BOOST_LOG(info) << "Preserving Duo display refresh rate " << targetRefreshRate << "Hz (stream fps: " << config.framerate << ")";
+    }
+
     // Log the call
-    BOOST_LOG(info) << "Requesting mode change to " << targetWidth << "x" << targetHeight << "@" << config.framerate << " using the " << (config.dynamicRange != 0 ? "HDR" : "SDR") << " colorspace";
+    BOOST_LOG(info) << "Requesting mode change to " << targetWidth << "x" << targetHeight << "@" << targetRefreshRate << " using the " << (config.dynamicRange != 0 ? "HDR" : "SDR") << " colorspace";
 
     // Set the mode parameters
     mode.Width = targetWidth;
     mode.Height = targetHeight;
-    mode.RefreshRate = config.framerate;
+    mode.RefreshRate = targetRefreshRate;
     mode.HDR = config.dynamicRange != 0;
   }
 

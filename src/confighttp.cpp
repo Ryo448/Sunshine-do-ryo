@@ -1185,6 +1185,7 @@ namespace confighttp {
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
       file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+      config::apply_dd_display_mode_vars(config::parse_config(config_stream.str()));
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {

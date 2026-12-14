@@ -108,7 +108,7 @@ jobs:
         shell: msys2 {0}
         working-directory: build/tests
         run: |
-          ./test_sunshine.exe --gtest_color=yes --gtest_filter="VelvetMultiTouch*.*:VelvetCursorProtocol.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*:Duomic*Test.*:DuoInputChannelTest.*:-DuomicBridgeTest.TakesTheBridgeFromAWriterThatHasGone"
+          ./test_sunshine.exe --gtest_color=yes --gtest_filter="DuoDisplayModeTest.*:VelvetMultiTouch*.*:VelvetCursorProtocol.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*:Duomic*Test.*:DuoInputChannelTest.*:-DuomicBridgeTest.TakesTheBridgeFromAWriterThatHasGone"
 
       - name: Stage Artifact
         shell: msys2 {0}
