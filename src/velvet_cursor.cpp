@@ -8,12 +8,14 @@
 
 // standard includes
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // local includes
@@ -110,6 +112,13 @@ namespace velvet_cursor {
         }
         currently_hidden_ = hidden;
         return true;
+      }
+
+      void refresh_hidden() {
+        if (initialized_ && currently_hidden_ && mag_show_cursor_) {
+          mag_show_cursor_(TRUE);
+          mag_show_cursor_(FALSE);
+        }
       }
 
       void uninit() {
@@ -279,6 +288,146 @@ namespace velvet_cursor {
       return true;
     }
 
+    constexpr std::array<UINT, 16> kSystemCursorIds = {
+      32512u,  // OCR_NORMAL
+      32513u,  // OCR_IBEAM
+      32514u,  // OCR_WAIT
+      32515u,  // OCR_CROSS
+      32516u,  // OCR_UP
+      32642u,  // OCR_SIZENWSE
+      32643u,  // OCR_SIZENESW
+      32644u,  // OCR_SIZEWE
+      32645u,  // OCR_SIZENS
+      32646u,  // OCR_SIZEALL
+      32648u,  // OCR_NO
+      32649u,  // OCR_HAND
+      32650u,  // OCR_APPSTARTING
+      32651u,  // OCR_HELP
+      32671u,  // OCR_PIN
+      32672u,  // OCR_PERSON
+    };
+
+    HCURSOR create_transparent_cursor() {
+      constexpr int cw = 32;
+      constexpr int ch = 32;
+      constexpr std::size_t mask_bytes = ((cw + 15) / 16) * 2u * ch;
+      std::array<std::uint8_t, mask_bytes> and_mask {};
+      std::array<std::uint8_t, mask_bytes> xor_mask {};
+      and_mask.fill(0xFFu);
+      xor_mask.fill(0x00u);
+      return CreateCursor(GetModuleHandleW(nullptr), 0, 0, cw, ch, and_mask.data(), xor_mask.data());
+    }
+
+    bool has_any_visible_alpha(const cursor_image_t &img) {
+      for (std::size_t i = 3; i < img.rgba.size(); i += 4) {
+        if (img.rgba[i] != 0u) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * @brief Temporarily replaces standard Win32 system cursors with 100% transparent cursors while
+     *        caching their real RGBA8888 bitmaps so DWM/DuoIdd never stamps frozen ghost shapes.
+     */
+    class system_cursor_blanker_t {
+    public:
+      ~system_cursor_blanker_t() {
+        restore();
+      }
+
+      bool apply() {
+        if (applied_) {
+          return true;
+        }
+
+        // Recover default cursors first if a previous process crashed while blanked.
+        if (auto probe_handle = static_cast<HCURSOR>(LoadImageW(nullptr, MAKEINTRESOURCEW(32512u), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE))) {
+          cursor_image_t probe_img;
+          if (!extract_cursor_bitmap(probe_handle, probe_img) || !has_any_visible_alpha(probe_img)) {
+            SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+          }
+        } else {
+          SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+        }
+
+        cached_cursors_.clear();
+
+        struct cached_entry_t {
+          UINT id;
+          HCURSOR pre_handle;
+          std::shared_ptr<const cursor_image_t> snap;
+        };
+
+        std::vector<cached_entry_t> entries;
+        entries.reserve(kSystemCursorIds.size());
+
+        for (UINT id : kSystemCursorIds) {
+          HCURSOR pre_handle = static_cast<HCURSOR>(
+            LoadImageW(nullptr, MAKEINTRESOURCEW(id), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE)
+          );
+          if (!pre_handle) {
+            continue;
+          }
+          auto snap = std::make_shared<cursor_image_t>();
+          if (!extract_cursor_bitmap(pre_handle, *snap) || !has_any_visible_alpha(*snap)) {
+            continue;
+          }
+          cached_cursors_[pre_handle] = snap;
+          entries.push_back({id, pre_handle, std::move(snap)});
+        }
+
+        for (const auto &entry : entries) {
+          HCURSOR blank = create_transparent_cursor();
+          if (!blank) {
+            continue;
+          }
+          if (!SetSystemCursor(blank, entry.id)) {
+            DestroyCursor(blank);
+            continue;
+          }
+          applied_ = true;
+
+          HCURSOR post_handle = static_cast<HCURSOR>(
+            LoadImageW(nullptr, MAKEINTRESOURCEW(entry.id), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE)
+          );
+          if (post_handle && post_handle != entry.pre_handle) {
+            cached_cursors_[post_handle] = entry.snap;
+          }
+        }
+
+        return applied_;
+      }
+
+      std::shared_ptr<const cursor_image_t> find_cached(HCURSOR hcursor) const {
+        if (!hcursor) {
+          return nullptr;
+        }
+        auto it = cached_cursors_.find(hcursor);
+        if (it != cached_cursors_.end()) {
+          return it->second;
+        }
+        return nullptr;
+      }
+
+      void restore() {
+        if (!applied_) {
+          return;
+        }
+        if (!SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0)) {
+          BOOST_LOG(warning) << "Velvet cursor: SystemParametersInfoW(SPI_SETCURSORS) failed [0x"sv
+                             << util::hex(GetLastError()).to_string_view() << ']';
+        }
+        cached_cursors_.clear();
+        applied_ = false;
+      }
+
+    private:
+      bool applied_ = false;
+      std::unordered_map<HCURSOR, std::shared_ptr<const cursor_image_t>> cached_cursors_;
+    };
+
     class cursor_monitor_t {
     public:
       ~cursor_monitor_t() {
@@ -382,11 +531,15 @@ namespace velvet_cursor {
         // Attach this dedicated worker thread to the active input desktop before initializing Magnification.
         platf::syncThreadDesktop();
 
+        system_cursor_blanker_t blanker;
+        blanker.apply();
+
         magnification_cursor_suppressor_t suppressor;
         suppressor.set_hidden(true);
 
-        auto restore_guard = util::fail_guard([&suppressor]() {
+        auto restore_guard = util::fail_guard([&blanker, &suppressor]() {
           suppressor.uninit();
+          blanker.restore();
         });
 
         HCURSOR last_hcursor = nullptr;
@@ -415,9 +568,11 @@ namespace velvet_cursor {
             const DWORD err = GetLastError();
             if (err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_HANDLE) {
               // Desktop transition (e.g. UAC prompt, lock screen, session reconnect):
-              // uninitialize Magnification, re-sync to input desktop, and re-apply cursor suppression.
+              // restore system cursors & uninitialize Magnification, re-sync to input desktop, and re-apply suppression.
               suppressor.uninit();
+              blanker.restore();
               if (platf::syncThreadDesktop() != nullptr) {
+                blanker.apply();
                 suppressor.set_hidden(true);
                 ci = {};
                 ci.cbSize = sizeof(CURSORINFO);
@@ -434,7 +589,21 @@ namespace velvet_cursor {
             const bool visibility_changed = !has_published || !last_visible;
             const bool periodic_due = (now - last_extract_time) >= periodic_recheck_interval;
 
-            if (do_force || handle_changed || visibility_changed || periodic_due) {
+            if (auto cached = blanker.find_cached(ci.hCursor)) {
+              if (handle_changed && last_hcursor != nullptr && !blanker.find_cached(last_hcursor)) {
+                suppressor.refresh_hidden();
+              }
+              if (do_force || handle_changed || visibility_changed) {
+                last_hcursor = ci.hCursor;
+                last_visible = true;
+                has_published = true;
+                last_extract_time = now;
+                publish(std::move(cached));
+              }
+            } else if (do_force || handle_changed || visibility_changed || periodic_due) {
+              if (handle_changed) {
+                suppressor.refresh_hidden();
+              }
               auto snap = std::make_shared<cursor_image_t>();
               if (extract_cursor_bitmap(ci.hCursor, *snap)) {
                 last_hcursor = ci.hCursor;
@@ -497,6 +666,7 @@ namespace velvet_cursor {
     std::thread([]() {
       platf::set_thread_name("velvet::cursor_restore");
       platf::syncThreadDesktop();
+      SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
       magnification_cursor_suppressor_t suppressor;
       if (suppressor.init()) {
         suppressor.set_hidden(false);
