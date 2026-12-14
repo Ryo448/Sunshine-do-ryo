@@ -1718,43 +1718,60 @@ namespace platf {
     std::array<std::uint8_t, velvet_multitouch::max_contacts> primary_states {};
     const auto contact_count = std::min<std::size_t>(frame.contacts.size(), velvet_multitouch::max_contacts);
     bool needs_pre_release_move = false;
+    bool reset_attempted = false;
 
-    for (std::size_t idx = 0; idx < contact_count; ++idx) {
-      const auto &c = frame.contacts[idx];
-      primary_states[idx] = static_cast<std::uint8_t>(c.state & velvet_multitouch::contact_state_mask);
-      target_px[idx] = compute_touch_pixel(c.x, touch_port.offset_x, touch_port.width);
-      target_py[idx] = compute_touch_pixel(c.y, touch_port.offset_y, touch_port.height);
+    for (std::size_t restart = 0; restart < 2; ++restart) {
+      std::array<bool, velvet_multitouch::max_contacts> claimed_slots {};
+      needs_pre_release_move = false;
+      bool exhausted = false;
 
-      UINT32 slot_idx = state->slots.size();
-      for (UINT32 s = 0; s < state->slots.size(); ++s) {
-        if (state->slots[s].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
-            state->slots[s].touchInfo.pointerInfo.pointerId == c.pointer_id) {
-          slot_idx = s;
-          break;
-        }
-      }
-      if (slot_idx == state->slots.size()) {
+      for (std::size_t idx = 0; idx < contact_count; ++idx) {
+        const auto &c = frame.contacts[idx];
+        primary_states[idx] = static_cast<std::uint8_t>(c.state & velvet_multitouch::contact_state_mask);
+        target_px[idx] = compute_touch_pixel(c.x, touch_port.offset_x, touch_port.width);
+        target_py[idx] = compute_touch_pixel(c.y, touch_port.offset_y, touch_port.height);
+
+        UINT32 slot_idx = state->slots.size();
         for (UINT32 s = 0; s < state->slots.size(); ++s) {
-          if (state->slots[s].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
+          if (state->slots[s].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
+              state->slots[s].touchInfo.pointerInfo.pointerId == c.pointer_id) {
             slot_idx = s;
             break;
           }
         }
-      }
-      if (slot_idx == state->slots.size()) {
-        BOOST_LOG(warning) << "No free synthetic multi-touch slots; resetting active touches"sv;
-        cancel_all_synthetic_touches_locked(*state);
-        slot_idx = 0;
+        if (slot_idx == state->slots.size()) {
+          for (UINT32 s = 0; s < state->slots.size(); ++s) {
+            if (state->slots[s].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE && !claimed_slots[s]) {
+              slot_idx = s;
+              break;
+            }
+          }
+        }
+        if (slot_idx == state->slots.size()) {
+          if (!reset_attempted) {
+            BOOST_LOG(warning) << "No free synthetic multi-touch slots; resetting active touches"sv;
+            cancel_all_synthetic_touches_locked(*state);
+            reset_attempted = true;
+            exhausted = true;
+            break;
+          }
+          slot_idx = static_cast<UINT32>(idx);
+        }
+
+        claimed_slots[slot_idx] = true;
+        slot_for_contact[idx] = slot_idx;
+        if ((primary_states[idx] == velvet_multitouch::contact_state_up ||
+             primary_states[idx] == velvet_multitouch::contact_state_cancel) &&
+            (state->slots[slot_idx].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) &&
+            (!state->has_last_pixel[slot_idx] ||
+             state->last_pixel[slot_idx].x != target_px[idx] ||
+             state->last_pixel[slot_idx].y != target_py[idx])) {
+          needs_pre_release_move = true;
+        }
       }
 
-      slot_for_contact[idx] = slot_idx;
-      if ((primary_states[idx] == velvet_multitouch::contact_state_up ||
-           primary_states[idx] == velvet_multitouch::contact_state_cancel) &&
-          (state->slots[slot_idx].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) &&
-          (!state->has_last_pixel[slot_idx] ||
-           state->last_pixel[slot_idx].x != target_px[idx] ||
-           state->last_pixel[slot_idx].y != target_py[idx])) {
-        needs_pre_release_move = true;
+      if (!exhausted) {
+        break;
       }
     }
 
@@ -1776,6 +1793,11 @@ namespace platf {
       }
       for (UINT32 s = 0; s < state->active_slots; ++s) {
         state->slots[s].touchInfo.pointerInfo.pointerFlags &= ~synthetic_touch_edge_flags;
+      }
+      for (std::size_t idx = 0; idx < contact_count; ++idx) {
+        if (primary_states[idx] == velvet_multitouch::contact_state_down) {
+          primary_states[idx] = velvet_multitouch::contact_state_move;
+        }
       }
       // Re-resolve slot indices after compaction.
       for (std::size_t idx = 0; idx < contact_count; ++idx) {

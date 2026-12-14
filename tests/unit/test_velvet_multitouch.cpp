@@ -553,6 +553,24 @@ TEST_F(VelvetMultiTouchWindowsTest, OverloadDropsMoveUnitsWhilePreservingTransit
 }
 
 TEST_F(VelvetMultiTouchWindowsTest, RecoversAfterInjectionFailureAndHandlesRepeatCancelConcurrency) {
+  struct ScopedTaskPool {
+    bool started {false};
+
+    ScopedTaskPool() {
+      if (!task_pool.running()) {
+        task_pool.start(1);
+        started = true;
+      }
+    }
+
+    ~ScopedTaskPool() {
+      if (started) {
+        task_pool.stop();
+        task_pool.join();
+      }
+    }
+  } scoped_task_pool;
+
   auto session_mail = std::make_shared<safe::mail_raw_t>();
   auto stream_input = input::alloc(session_mail, "recovery-client");
   ASSERT_NE(stream_input, nullptr);
@@ -584,13 +602,20 @@ TEST_F(VelvetMultiTouchWindowsTest, RecoversAfterInjectionFailureAndHandlesRepea
   platf::touch_frame_update(client_ctx, viewport, f2);
   EXPECT_EQ(mock_env().create_count, 2);
 
-  // Let repeat timer run (>= 120ms while held down), then race cancel_all + teardown safely
-  std::this_thread::sleep_for(std::chrono::milliseconds(130));
-  {
-    auto &env = mock_env();
-    std::lock_guard lock {env.mutex};
-    EXPECT_GE(env.calls.size(), 2U);
+  // Let repeat timer run (>= 50ms while held down), then race cancel_all + teardown safely
+  std::size_t observed_calls = 0;
+  for (int i = 0; i < 50; ++i) {
+    {
+      auto &env = mock_env();
+      std::lock_guard lock {env.mutex};
+      observed_calls = env.calls.size();
+    }
+    if (observed_calls >= 2U) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
+  EXPECT_GE(observed_calls, 2U);
 
   platf::touch_frame_t cancel_frame;
   cancel_frame.cancel_all = true;
