@@ -31,6 +31,7 @@ extern "C" {
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
+#include "velvet_clipboard.h"
 #include "velvet_cursor_protocol.h"
 #include "velvet_multitouch.h"
 #include "video.h"
@@ -881,7 +882,12 @@ namespace rtsp_stream {
     // session waiting to receive one, so that a client is never handed audio this host has nowhere to take.
     const auto microphone_feature = duomic::available() ? duomic::host_feature : 0U;
     const auto atomic_touch_feature = platf::supports_atomic_touch_frames() ? velvet_multitouch::host_feature : 0U;
-    ss << "a=x-ss-general.featureFlags:" << ((uint32_t) platf::get_capabilities() | microphone_feature | velvet_cursor::host_feature | atomic_touch_feature) << std::endl;
+#ifdef _WIN32
+    const auto clipboard_sync_feature = velvet_clipboard::host_feature;
+#else
+    const auto clipboard_sync_feature = 0U;
+#endif
+    ss << "a=x-ss-general.featureFlags:" << ((uint32_t) platf::get_capabilities() | microphone_feature | velvet_cursor::host_feature | atomic_touch_feature | clipboard_sync_feature) << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

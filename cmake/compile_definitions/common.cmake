@@ -175,6 +175,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/velvet_cursor.cpp"
         "${CMAKE_SOURCE_DIR}/src/velvet_cursor.h"
         "${CMAKE_SOURCE_DIR}/src/velvet_cursor_protocol.h"
+        "${CMAKE_SOURCE_DIR}/src/velvet_clipboard.cpp"
+        "${CMAKE_SOURCE_DIR}/src/velvet_clipboard.h"
         "${CMAKE_SOURCE_DIR}/src/platform/common.h"
         "${CMAKE_SOURCE_DIR}/src/platform/permissions.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/permissions.h"

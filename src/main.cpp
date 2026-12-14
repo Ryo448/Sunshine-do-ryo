@@ -41,6 +41,7 @@
 #include "process.h"
 #include "system_tray.h"
 #include "upnp.h"
+#include "velvet_clipboard.h"
 #include "velvet_cursor.h"
 #include "video.h"
 
@@ -305,6 +306,7 @@ int main(int argc, char *argv[]) {
   velvet_cursor::restore_host_cursor_on_startup();
   auto velvet_cursor_shutdown_guard = util::fail_guard([]() {
     velvet_cursor::shutdown();
+    velvet_clipboard::shutdown();
   });
 
   // We must create a hidden window to receive shutdown notifications since we load gdi32.dll

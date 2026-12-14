@@ -40,6 +40,7 @@ extern "C" {
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "utility.h"
+#include "velvet_clipboard.h"
 #include "velvet_cursor.h"
 #include "velvet_multitouch.h"
 
@@ -61,8 +62,10 @@ constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
 constexpr int IDX_CURSOR_SHAPE = 17;  ///< Control-stream message index for Velvet cursor shape updates.
 constexpr int IDX_SET_LOCAL_CURSOR_MODE = 18;  ///< Control-stream message index for Velvet local cursor mode toggles.
+constexpr int IDX_CLIPBOARD_TEXT = 19;  ///< Control-stream message index for Velvet host clipboard text updates.
+constexpr int IDX_SET_CLIPBOARD_SYNC_MODE = 20;  ///< Control-stream message index for Velvet clipboard sync mode toggles.
 
-static constexpr std::array<short, 19> packetTypes = {
+static constexpr std::array<short, 21> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
   0x0301,  // Invalidate reference frames
@@ -82,6 +85,8 @@ static constexpr std::array<short, 19> packetTypes = {
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
   0x5560,  // Cursor shape update (Velvet local cursor extension)
   0x5561,  // Set local cursor mode (Velvet local cursor extension)
+  0x5562,  // Clipboard text update (Velvet clipboard sync extension)
+  0x5563,  // Set clipboard sync mode (Velvet clipboard sync extension)
 };
 
 static_assert(
@@ -91,6 +96,14 @@ static_assert(
 static_assert(
   static_cast<std::uint16_t>(packetTypes[IDX_SET_LOCAL_CURSOR_MODE]) == velvet_cursor::packet_type_set_local_cursor_mode,
   "IDX_SET_LOCAL_CURSOR_MODE must equal 0x5561"
+);
+static_assert(
+  static_cast<std::uint16_t>(packetTypes[IDX_CLIPBOARD_TEXT]) == velvet_clipboard::packet_type_clipboard_text,
+  "IDX_CLIPBOARD_TEXT must equal 0x5562"
+);
+static_assert(
+  static_cast<std::uint16_t>(packetTypes[IDX_SET_CLIPBOARD_SYNC_MODE]) == velvet_clipboard::packet_type_set_clipboard_sync_mode,
+  "IDX_SET_CLIPBOARD_SYNC_MODE must equal 0x5563"
 );
 
 namespace asio = boost::asio;
@@ -585,6 +598,8 @@ namespace stream {
       std::atomic<bool> local_cursor_mode {false};  ///< Whether Velvet local cursor mode is active for this session.
       velvet_cursor::session_dedup_state_t cursor_dedup {};  ///< Deduplication state for outbound 0x5560 cursor updates.
       std::uint64_t last_cursor_seq {0};  ///< Last processed cursor monitor generation for this session.
+      std::atomic<bool> clipboard_sync_mode {false};  ///< Whether Velvet host-to-client clipboard sync is enabled for this session.
+      std::uint64_t last_clipboard_seq {0};  ///< Last clipboard snapshot sequence delivered to this session.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
@@ -599,6 +614,9 @@ namespace stream {
     ~session_t() {
       if (control.local_cursor_mode.exchange(false, std::memory_order_acq_rel)) {
         velvet_cursor::release_local_cursor();
+      }
+      if (control.clipboard_sync_mode.exchange(false, std::memory_order_acq_rel)) {
+        velvet_clipboard::release_clipboard_sync();
       }
     }
   };
@@ -1253,6 +1271,60 @@ namespace stream {
   }
 
   /**
+   * @brief Disable Velvet host-to-client clipboard sync for a session and release the monitor if acquired.
+   */
+  void disable_clipboard_sync(session_t *session) {
+    if (!session) {
+      return;
+    }
+    if (session->control.clipboard_sync_mode.exchange(false, std::memory_order_acq_rel)) {
+      velvet_clipboard::release_clipboard_sync();
+    }
+    session->control.last_clipboard_seq = 0;
+  }
+
+  /**
+   * @brief Send a Velvet clipboard text update (`0x5562`) over the encrypted ENet control stream.
+   */
+  int send_clipboard_text(session_t *session, const velvet_clipboard::clipboard_snapshot_t &snap) {
+    if (!session || !session->control.peer || !session->broadcast_ref) {
+      return -1;
+    }
+
+    const auto payload_bytes = velvet_clipboard::serialize_clipboard_text_payload(snap.utf8_text, snap.truncated);
+    if (payload_bytes.size() < velvet_clipboard::header_bytes || payload_bytes.size() > velvet_clipboard::max_payload_bytes) {
+      BOOST_LOG(warning) << "Refusing invalid Velvet clipboard payload size="sv << payload_bytes.size();
+      return -1;
+    }
+
+    std::vector<std::uint8_t> plaintext(sizeof(control_header_v2) + payload_bytes.size());
+    control_header_v2 header {};
+    header.type = util::endian::little<std::uint16_t>(static_cast<std::uint16_t>(packetTypes[IDX_CLIPBOARD_TEXT]));
+    header.payloadLength = util::endian::little<std::uint16_t>(static_cast<std::uint16_t>(payload_bytes.size()));
+    std::memcpy(plaintext.data(), &header, sizeof(header));
+    std::memcpy(plaintext.data() + sizeof(header), payload_bytes.data(), payload_bytes.size());
+
+    std::vector<std::uint8_t> encrypted_payload;
+    auto payload = encode_control(
+      session,
+      std::string_view {reinterpret_cast<const char *>(plaintext.data()), plaintext.size()},
+      encrypted_payload
+    );
+    if (payload.empty()) {
+      return -1;
+    }
+
+    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+      TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
+      BOOST_LOG(warning) << "Couldn't send Velvet clipboard text to ["sv << addr << ':' << port << ']';
+      return -1;
+    }
+
+    session->broadcast_ref->control_server.flush();
+    return 0;
+  }
+
+  /**
    * @brief Send a Velvet cursor shape update (`0x5560`) over the encrypted ENet control stream.
    *
    * Uses heap-backed buffers so payloads up to 36,878 bytes (40KB encrypted envelope) never overflow the stack.
@@ -1386,6 +1458,30 @@ namespace stream {
       }
     });
 
+    server->map(packetTypes[IDX_SET_CLIPBOARD_SYNC_MODE], [](session_t *session, const std::string_view &payload) {
+      if (!velvet_clipboard::client_supports_clipboard_sync(static_cast<std::uint32_t>(session->config.mlFeatureFlags))) {
+        BOOST_LOG(debug) << "Ignoring IDX_SET_CLIPBOARD_SYNC_MODE from client without ML_FF_VELVET_CLIPBOARD_SYNC"sv;
+        return;
+      }
+
+      velvet_clipboard::mode_request_t req {};
+      if (!velvet_clipboard::parse_mode_request(payload, req)) {
+        BOOST_LOG(warning) << "Ignoring malformed IDX_SET_CLIPBOARD_SYNC_MODE payload (size="sv << payload.size() << ')';
+        return;
+      }
+
+      if (req.enabled) {
+        BOOST_LOG(info) << "Enabling Velvet clipboard sync mode"sv;
+        if (!session->control.clipboard_sync_mode.exchange(true, std::memory_order_acq_rel)) {
+          velvet_clipboard::acquire_clipboard_sync();
+        }
+        session->control.last_clipboard_seq = velvet_clipboard::current_sequence();
+      } else {
+        BOOST_LOG(info) << "Disabling Velvet clipboard sync mode"sv;
+        disable_clipboard_sync(session);
+      }
+    });
+
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
 
@@ -1490,6 +1586,7 @@ namespace stream {
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
       bool any_local_cursor_active = false;
+      bool any_clipboard_sync_active = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1512,6 +1609,7 @@ namespace stream {
 
           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
             disable_local_cursor(session);
+            disable_clipboard_sync(session);
             pos = server->_sessions->erase(pos);
 
             if (session->control.peer) {
@@ -1562,6 +1660,20 @@ namespace stream {
                 }
               }
             }
+
+            if (session->control.peer && session->control.clipboard_sync_mode.load(std::memory_order_acquire)) {
+              any_clipboard_sync_active = true;
+              const auto clip_seq = velvet_clipboard::current_sequence();
+              if (clip_seq != session->control.last_clipboard_seq) {
+                if (auto snap = velvet_clipboard::latest_snapshot()) {
+                  if (send_clipboard_text(session, *snap) == 0) {
+                    session->control.last_clipboard_seq = clip_seq;
+                  }
+                } else {
+                  session->control.last_clipboard_seq = clip_seq;
+                }
+              }
+            }
           }
 
           ++pos;
@@ -1574,7 +1686,8 @@ namespace stream {
         break;
       }
 
-      server->iterate(any_local_cursor_active ? 16ms : 150ms);
+      const auto poll_interval = any_local_cursor_active ? 16ms : (any_clipboard_sync_active ? 80ms : 150ms);
+      server->iterate(poll_interval);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1594,6 +1707,7 @@ namespace stream {
       auto session = *pos;
 
       disable_local_cursor(session);
+      disable_clipboard_sync(session);
 
       // We may not have gotten far enough to have an ENet connection yet
       if (session->control.peer) {
@@ -2395,6 +2509,7 @@ namespace stream {
      * @brief Stop the active streaming session and prevent new packets from being queued.
      */
     void stop(session_t &session) {
+      disable_clipboard_sync(&session);
       while_starting_do_nothing(session.state);
       auto expected = state_e::RUNNING;
       auto already_stopping = !session.state.compare_exchange_strong(expected, state_e::STOPPING);
@@ -2430,6 +2545,7 @@ namespace stream {
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
       disable_local_cursor(&session);
+      disable_clipboard_sync(&session);
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input);
@@ -2462,6 +2578,7 @@ namespace stream {
      */
     int start(session_t &session, const std::string &addr_string) {
       disable_local_cursor(&session);
+      disable_clipboard_sync(&session);
       session.input = input::alloc(session.mail, session.input_session_id);
 
       session.broadcast_ref = broadcast.ref();
