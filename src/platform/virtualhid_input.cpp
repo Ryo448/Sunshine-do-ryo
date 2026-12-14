@@ -1233,6 +1233,16 @@ namespace platf {
     virtualhid::touch_update(virtualhid::get_client_context(input), touch_port, touch);
   }
 
+#ifndef _WIN32
+  void touch_frame_update(client_input_t *, const touch_port_t &, const touch_frame_t &) {
+    // Non-Windows platforms currently fall back to legacy SS_TOUCH_PACKET.
+  }
+
+  bool supports_atomic_touch_frames() {
+    return false;
+  }
+#endif
+
   void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
     virtualhid::pen_update(virtualhid::get_client_context(input), touch_port, pen);
   }

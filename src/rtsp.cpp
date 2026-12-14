@@ -32,6 +32,7 @@ extern "C" {
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
+#include "velvet_multitouch.h"
 #include "video.h"
 
 namespace asio = boost::asio;
@@ -894,7 +895,8 @@ namespace rtsp_stream {
     std::stringstream ss;
 
     // Tell the client about our supported features
-    ss << "a=x-ss-general.featureFlags:" << (platf::get_capabilities() | platf::platform_caps::controller_model | platf::platform_caps::velvet_local_cursor) << std::endl;
+    const auto atomic_touch_feature = platf::supports_atomic_touch_frames() ? velvet_multitouch::host_feature : 0U;
+    ss << "a=x-ss-general.featureFlags:" << (platf::get_capabilities() | platf::platform_caps::controller_model | platf::platform_caps::velvet_local_cursor | atomic_touch_feature) << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

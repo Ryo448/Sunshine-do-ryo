@@ -18,7 +18,12 @@
 #include <Windows.h>
 
 // standard includes
+#include <algorithm>
+#include <cmath>
 #include <memory>
+#include <mutex>
+#include <numbers>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -34,6 +39,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/virtualhid_input.h"
+#include "src/velvet_multitouch.h"
 
 namespace platf {
   using namespace std::literals;
@@ -638,6 +644,303 @@ namespace platf {
   /**
    * @brief Per-client virtual devices for touch and pen input.
    */
+  using create_synthetic_pointer_device_fn = HSYNTHETICPOINTERDEVICE(WINAPI *)(POINTER_INPUT_TYPE, ULONG, POINTER_FEEDBACK_MODE);
+  using inject_synthetic_pointer_input_fn = BOOL(WINAPI *)(HSYNTHETICPOINTERDEVICE, CONST POINTER_TYPE_INFO *, UINT32);
+  using destroy_synthetic_pointer_device_fn = VOID(WINAPI *)(HSYNTHETICPOINTERDEVICE);
+
+  struct synthetic_touch_api_t {
+    create_synthetic_pointer_device_fn create {};
+    inject_synthetic_pointer_input_fn inject {};
+    destroy_synthetic_pointer_device_fn destroy {};
+
+    [[nodiscard]] bool available() const {
+      return create && inject && destroy;
+    }
+  };
+
+#ifdef SUNSHINE_TESTS
+  std::mutex &synthetic_touch_hook_mutex() {
+    static std::mutex m;
+    return m;
+  }
+
+  std::optional<synthetic_touch_api_t> &synthetic_touch_test_api() {
+    static std::optional<synthetic_touch_api_t> api;
+    return api;
+  }
+#endif
+
+  synthetic_touch_api_t resolve_synthetic_touch_api() {
+#ifdef SUNSHINE_TESTS
+    {
+      std::lock_guard lock {synthetic_touch_hook_mutex()};
+      if (synthetic_touch_test_api().has_value()) {
+        return *synthetic_touch_test_api();
+      }
+    }
+#endif
+    const auto user32 = GetModuleHandleA("user32.dll");
+    if (!user32) {
+      return {};
+    }
+    synthetic_touch_api_t api;
+    api.create = reinterpret_cast<create_synthetic_pointer_device_fn>(
+      reinterpret_cast<void *>(GetProcAddress(user32, "CreateSyntheticPointerDevice"))
+    );
+    api.inject = reinterpret_cast<inject_synthetic_pointer_input_fn>(
+      reinterpret_cast<void *>(GetProcAddress(user32, "InjectSyntheticPointerInput"))
+    );
+    api.destroy = reinterpret_cast<destroy_synthetic_pointer_device_fn>(
+      reinterpret_cast<void *>(GetProcAddress(user32, "DestroySyntheticPointerDevice"))
+    );
+    return api;
+  }
+
+  constexpr auto synthetic_touch_repeat_interval = 50ms;
+  constexpr UINT32 synthetic_touch_edge_flags = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;
+
+  struct synthetic_touch_state_t: std::enable_shared_from_this<synthetic_touch_state_t> {
+    std::mutex mutex;
+    bool shutting_down {false};
+    synthetic_touch_api_t api {};
+    HSYNTHETICPOINTERDEVICE device {nullptr};
+    std::array<POINTER_TYPE_INFO, velvet_multitouch::max_contacts> slots {};
+    std::array<bool, velvet_multitouch::max_contacts> has_last_pixel {};
+    std::array<POINT, velvet_multitouch::max_contacts> last_pixel {};
+    UINT32 active_slots {0};
+    HDESK last_input_desktop {nullptr};
+    thread_pool_util::ThreadPool::task_id_t repeat_task {};
+
+    ~synthetic_touch_state_t() {
+      std::lock_guard lock {mutex};
+      shutting_down = true;
+      if (repeat_task) {
+        task_pool.cancel(repeat_task);
+        repeat_task = nullptr;
+      }
+      if (device && api.available()) {
+        if (active_slots > 0) {
+          for (UINT32 i = 0; i < active_slots; ++i) {
+            auto &pi = slots[i].touchInfo.pointerInfo;
+            pi.pointerFlags = (pi.pointerFlags & POINTER_FLAG_INCONTACT ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE) | POINTER_FLAG_CANCELED;
+            pi.dwTime = 0;
+            pi.PerformanceCount = 0;
+            slots[i].touchInfo.touchMask = TOUCH_MASK_NONE;
+          }
+          api.inject(device, slots.data(), active_slots);
+        }
+        api.destroy(device);
+        device = nullptr;
+      }
+      slots = {};
+      has_last_pixel = {};
+      last_pixel = {};
+      active_slots = 0;
+    }
+  };
+
+  void compact_synthetic_touch_slots(synthetic_touch_state_t &state) {
+    UINT32 write = 0;
+    for (UINT32 read = 0; read < state.slots.size(); ++read) {
+      if (state.slots[read].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+        if (write != read) {
+          state.slots[write] = state.slots[read];
+          state.has_last_pixel[write] = state.has_last_pixel[read];
+          state.last_pixel[write] = state.last_pixel[read];
+          state.slots[read] = {};
+          state.has_last_pixel[read] = false;
+          state.last_pixel[read] = {};
+        }
+        ++write;
+      }
+    }
+    state.active_slots = write;
+  }
+
+  bool inject_synthetic_touch_with_desktop_retry(synthetic_touch_state_t &state, POINTER_TYPE_INFO *pointer_info, UINT32 count) {
+    if (!state.device || !state.api.available()) {
+      return false;
+    }
+    if (state.api.inject(state.device, pointer_info, count)) {
+      return true;
+    }
+
+    const auto hDesk = syncThreadDesktop();
+    if (state.last_input_desktop != hDesk) {
+      state.last_input_desktop = hDesk;
+      if (state.api.inject(state.device, pointer_info, count)) {
+        return true;
+      }
+    }
+
+    const auto err = GetLastError();
+    BOOST_LOG(warning) << "InjectSyntheticPointerInput failed (err="sv << err << "), resetting synthetic touch device"sv;
+    state.api.destroy(state.device);
+    state.device = nullptr;
+    state.slots = {};
+    state.has_last_pixel = {};
+    state.last_pixel = {};
+    state.active_slots = 0;
+    return false;
+  }
+
+  void repeat_synthetic_touch(std::weak_ptr<synthetic_touch_state_t> weak_state) {
+    const auto state = weak_state.lock();
+    if (!state) {
+      return;
+    }
+
+    std::lock_guard lock {state->mutex};
+    state->repeat_task = nullptr;
+    if (state->shutting_down || !state->device || !state->api.available() || state->active_slots == 0) {
+      return;
+    }
+
+    compact_synthetic_touch_slots(*state);
+    if (state->active_slots == 0) {
+      return;
+    }
+
+    for (UINT32 i = 0; i < state->active_slots; ++i) {
+      auto &pi = state->slots[i].touchInfo.pointerInfo;
+      pi.pointerFlags &= ~synthetic_touch_edge_flags;
+      pi.pointerFlags |= POINTER_FLAG_UPDATE;
+      pi.dwTime = 0;
+      pi.PerformanceCount = 0;
+    }
+
+    if (inject_synthetic_touch_with_desktop_retry(*state, state->slots.data(), state->active_slots)) {
+      for (UINT32 i = 0; i < state->active_slots; ++i) {
+        state->slots[i].touchInfo.pointerInfo.pointerFlags &= ~synthetic_touch_edge_flags;
+      }
+      if (!state->shutting_down) {
+        state->repeat_task = task_pool.pushDelayed(repeat_synthetic_touch, synthetic_touch_repeat_interval, std::move(weak_state)).task_id;
+      }
+    }
+  }
+
+  void cancel_all_synthetic_touches_locked(synthetic_touch_state_t &state) {
+    if (state.repeat_task) {
+      task_pool.cancel(state.repeat_task);
+      state.repeat_task = nullptr;
+    }
+
+    compact_synthetic_touch_slots(state);
+    if (state.active_slots > 0 && state.device && state.api.available()) {
+      for (UINT32 i = 0; i < state.active_slots; ++i) {
+        auto &pi = state.slots[i].touchInfo.pointerInfo;
+        const bool was_in_contact = (pi.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+        pi.pointerFlags = (was_in_contact ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE) | POINTER_FLAG_CANCELED;
+        pi.dwTime = 0;
+        pi.PerformanceCount = 0;
+        state.slots[i].touchInfo.touchMask = TOUCH_MASK_NONE;
+      }
+      inject_synthetic_touch_with_desktop_retry(state, state.slots.data(), state.active_slots);
+    }
+
+    state.slots = {};
+    state.has_last_pixel = {};
+    state.last_pixel = {};
+    state.active_slots = 0;
+  }
+
+  LONG compute_touch_pixel(float normalized, int offset, int extent) {
+    const auto clamped = std::clamp(normalized, 0.0f, 1.0f);
+    return static_cast<LONG>(std::lround(clamped * static_cast<float>(extent) + static_cast<float>(offset)));
+  }
+
+  void populate_synthetic_touch_slot(
+    POINTER_TYPE_INFO &entry,
+    const touch_port_t &touch_port,
+    const touch_frame_contact_t &c,
+    std::uint8_t primary_state,
+    LONG px,
+    LONG py
+  ) {
+    entry.type = PT_TOUCH;
+    auto &ti = entry.touchInfo;
+    auto &pi = ti.pointerInfo;
+    pi.pointerType = PT_TOUCH;
+    pi.pointerId = c.pointer_id;
+    pi.ptPixelLocation.x = px;
+    pi.ptPixelLocation.y = py;
+    pi.dwTime = 0;
+    pi.PerformanceCount = 0;
+
+    pi.pointerFlags &= ~synthetic_touch_edge_flags;
+    switch (primary_state) {
+      case velvet_multitouch::contact_state_down:
+        if (pi.pointerFlags & POINTER_FLAG_INCONTACT) {
+          pi.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        } else {
+          pi.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+        }
+        break;
+      case velvet_multitouch::contact_state_move:
+        pi.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        break;
+      case velvet_multitouch::contact_state_hover:
+        pi.pointerFlags &= ~POINTER_FLAG_INCONTACT;
+        pi.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+        break;
+      case velvet_multitouch::contact_state_up:
+        pi.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+        pi.pointerFlags |= POINTER_FLAG_UP;
+        break;
+      case velvet_multitouch::contact_state_cancel:
+        pi.pointerFlags |= ((pi.pointerFlags & POINTER_FLAG_INCONTACT) ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE) | POINTER_FLAG_CANCELED;
+        pi.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+        break;
+      case velvet_multitouch::contact_state_hover_leave:
+      default:
+        pi.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+        pi.pointerFlags |= POINTER_FLAG_UPDATE;
+        break;
+    }
+
+    ti.touchMask = TOUCH_MASK_NONE;
+    if (pi.pointerFlags & POINTER_FLAG_INCONTACT) {
+      if (c.pressure_or_distance > 0.0f || (c.state & velvet_multitouch::contact_flag_has_pressure)) {
+        ti.touchMask |= TOUCH_MASK_PRESSURE;
+        ti.pressure = static_cast<UINT32>(std::lround(std::clamp(c.pressure_or_distance, 0.0f, 1.0f) * 1024.0f));
+      } else {
+        ti.pressure = 512;
+      }
+
+      if (c.contact_area_major > 0.0f && c.contact_area_minor > 0.0f) {
+        const float degs = (c.rotation == velvet_multitouch::rotation_unknown) ? 45.0f : static_cast<float>(c.rotation);
+        const float major_angle = degs * (std::numbers::pi_v<float> / 180.0f);
+        const float minor_angle = major_angle + (std::numbers::pi_v<float> / 2.0f);
+        const float cw = std::abs(std::cos(major_angle) * c.contact_area_major) + std::abs(std::cos(minor_angle) * c.contact_area_minor);
+        const float ch = std::abs(std::sin(major_angle) * c.contact_area_major) + std::abs(std::sin(minor_angle) * c.contact_area_minor);
+
+        ti.rcContact.left = std::max<LONG>(touch_port.offset_x, px - static_cast<LONG>(std::floor(cw / 2.0f)));
+        ti.rcContact.right = std::min<LONG>(touch_port.offset_x + touch_port.width, px + static_cast<LONG>(std::ceil(cw / 2.0f)));
+        ti.rcContact.top = std::max<LONG>(touch_port.offset_y, py - static_cast<LONG>(std::floor(ch / 2.0f)));
+        ti.rcContact.bottom = std::min<LONG>(touch_port.offset_y + touch_port.height, py + static_cast<LONG>(std::ceil(ch / 2.0f)));
+        if (ti.rcContact.right < ti.rcContact.left) {
+          ti.rcContact.right = ti.rcContact.left;
+        }
+        if (ti.rcContact.bottom < ti.rcContact.top) {
+          ti.rcContact.bottom = ti.rcContact.top;
+        }
+        ti.touchMask |= TOUCH_MASK_CONTACTAREA;
+      } else {
+        ti.rcContact = {};
+      }
+    } else {
+      ti.pressure = 0;
+      ti.rcContact = {};
+    }
+
+    if (c.rotation != velvet_multitouch::rotation_unknown) {
+      ti.touchMask |= TOUCH_MASK_ORIENTATION;
+      ti.orientation = static_cast<UINT32>(c.rotation % 360);
+    } else {
+      ti.orientation = 0;
+    }
+  }
+
   struct client_input_raw_t: public client_input_t {
     /**
      * @brief Create per-client raw input devices for touch and pen events.
@@ -645,9 +948,11 @@ namespace platf {
      * @param input Platform input backend that receives the event.
      */
     explicit client_input_raw_t(input_t &input):
-        virtualhid {input->virtualhid} {}
+        virtualhid {input->virtualhid},
+        synthetic_touch {std::make_shared<synthetic_touch_state_t>()} {}
 
     virtualhid::client_context_t virtualhid;  ///< libvirtualhid client context.
+    std::shared_ptr<synthetic_touch_state_t> synthetic_touch;  ///< Atomic Windows multi-touch state.
   };
 
   /**
@@ -1344,8 +1649,217 @@ namespace platf {
       } else {
         BOOST_LOG(warning) << "Unable to create libvirtualhid runtime for touch/pen capability detection"sv;
       }
+
+      if (supports_atomic_touch_frames()) {
+        caps |= platform_caps::velvet_multi_touch;
+      }
     }
 
     return caps;
   }
+
+  bool supports_atomic_touch_frames() {
+    if (!config::input.native_pen_touch) {
+      return false;
+    }
+    return resolve_synthetic_touch_api().available();
+  }
+
+  void touch_frame_update(client_input_t *input, const touch_port_t &touch_port, const touch_frame_t &frame) {
+    if (!input) {
+      return;
+    }
+    auto *raw = static_cast<client_input_raw_t *>(input);
+    const auto &state = raw->synthetic_touch;
+    if (!state) {
+      return;
+    }
+
+    std::lock_guard lock {state->mutex};
+    if (state->shutting_down) {
+      return;
+    }
+
+    if (!state->api.available()) {
+      state->api = resolve_synthetic_touch_api();
+      if (!state->api.available()) {
+        return;
+      }
+    }
+
+    if (state->repeat_task) {
+      task_pool.cancel(state->repeat_task);
+      state->repeat_task = nullptr;
+    }
+
+    if (frame.cancel_all) {
+      cancel_all_synthetic_touches_locked(*state);
+      return;
+    }
+
+    if (frame.contacts.empty()) {
+      return;
+    }
+
+    if (!state->device) {
+      state->device = state->api.create(PT_TOUCH, velvet_multitouch::max_contacts, POINTER_FEEDBACK_DEFAULT);
+      if (!state->device) {
+        BOOST_LOG(warning) << "Failed to create Windows synthetic multi-touch device: "sv << GetLastError();
+        return;
+      }
+    }
+
+    compact_synthetic_touch_slots(*state);
+
+    // Resolve slot index and pixel location for every contact in this atomic frame.
+    std::array<UINT32, velvet_multitouch::max_contacts> slot_for_contact {};
+    std::array<LONG, velvet_multitouch::max_contacts> target_px {};
+    std::array<LONG, velvet_multitouch::max_contacts> target_py {};
+    std::array<std::uint8_t, velvet_multitouch::max_contacts> primary_states {};
+    const auto contact_count = std::min<std::size_t>(frame.contacts.size(), velvet_multitouch::max_contacts);
+    bool needs_pre_release_move = false;
+
+    for (std::size_t idx = 0; idx < contact_count; ++idx) {
+      const auto &c = frame.contacts[idx];
+      primary_states[idx] = static_cast<std::uint8_t>(c.state & velvet_multitouch::contact_state_mask);
+      target_px[idx] = compute_touch_pixel(c.x, touch_port.offset_x, touch_port.width);
+      target_py[idx] = compute_touch_pixel(c.y, touch_port.offset_y, touch_port.height);
+
+      UINT32 slot_idx = state->slots.size();
+      for (UINT32 s = 0; s < state->slots.size(); ++s) {
+        if (state->slots[s].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
+            state->slots[s].touchInfo.pointerInfo.pointerId == c.pointer_id) {
+          slot_idx = s;
+          break;
+        }
+      }
+      if (slot_idx == state->slots.size()) {
+        for (UINT32 s = 0; s < state->slots.size(); ++s) {
+          if (state->slots[s].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
+            slot_idx = s;
+            break;
+          }
+        }
+      }
+      if (slot_idx == state->slots.size()) {
+        BOOST_LOG(warning) << "No free synthetic multi-touch slots; resetting active touches"sv;
+        cancel_all_synthetic_touches_locked(*state);
+        slot_idx = 0;
+      }
+
+      slot_for_contact[idx] = slot_idx;
+      if ((primary_states[idx] == velvet_multitouch::contact_state_up ||
+           primary_states[idx] == velvet_multitouch::contact_state_cancel) &&
+          (state->slots[slot_idx].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) &&
+          (!state->has_last_pixel[slot_idx] ||
+           state->last_pixel[slot_idx].x != target_px[idx] ||
+           state->last_pixel[slot_idx].y != target_py[idx])) {
+        needs_pre_release_move = true;
+      }
+    }
+
+    // Apply the exact final coordinate cleanly while still in contact before emitting UP/CANCEL.
+    if (needs_pre_release_move) {
+      for (std::size_t idx = 0; idx < contact_count; ++idx) {
+        const auto s = slot_for_contact[idx];
+        const auto p = primary_states[idx];
+        const auto pre_state = (p == velvet_multitouch::contact_state_up || p == velvet_multitouch::contact_state_cancel)
+                                 ? velvet_multitouch::contact_state_move
+                                 : p;
+        populate_synthetic_touch_slot(state->slots[s], touch_port, frame.contacts[idx], pre_state, target_px[idx], target_py[idx]);
+        state->has_last_pixel[s] = true;
+        state->last_pixel[s] = POINT {target_px[idx], target_py[idx]};
+      }
+      compact_synthetic_touch_slots(*state);
+      if (!inject_synthetic_touch_with_desktop_retry(*state, state->slots.data(), state->active_slots)) {
+        return;
+      }
+      for (UINT32 s = 0; s < state->active_slots; ++s) {
+        state->slots[s].touchInfo.pointerInfo.pointerFlags &= ~synthetic_touch_edge_flags;
+      }
+      // Re-resolve slot indices after compaction.
+      for (std::size_t idx = 0; idx < contact_count; ++idx) {
+        const auto pid = frame.contacts[idx].pointer_id;
+        for (UINT32 s = 0; s < state->active_slots; ++s) {
+          if (state->slots[s].touchInfo.pointerInfo.pointerId == pid) {
+            slot_for_contact[idx] = s;
+            break;
+          }
+        }
+      }
+    }
+
+    // Prepare every contact in the frame BEFORE a single atomic InjectSyntheticPointerInput call.
+    for (std::size_t idx = 0; idx < contact_count; ++idx) {
+      const auto s = slot_for_contact[idx];
+      populate_synthetic_touch_slot(
+        state->slots[s],
+        touch_port,
+        frame.contacts[idx],
+        primary_states[idx],
+        target_px[idx],
+        target_py[idx]
+      );
+      state->has_last_pixel[s] = true;
+      state->last_pixel[s] = POINT {target_px[idx], target_py[idx]};
+    }
+
+    compact_synthetic_touch_slots(*state);
+    if (state->active_slots == 0) {
+      return;
+    }
+
+    if (!inject_synthetic_touch_with_desktop_retry(*state, state->slots.data(), state->active_slots)) {
+      return;
+    }
+
+    // Clear edge flags and retire lifted/cancelled/left contacts.
+    for (std::size_t idx = 0; idx < contact_count; ++idx) {
+      const auto p = primary_states[idx];
+      const bool releasing = p == velvet_multitouch::contact_state_up ||
+                             p == velvet_multitouch::contact_state_cancel ||
+                             p == velvet_multitouch::contact_state_hover_leave;
+      if (releasing) {
+        const auto pid = frame.contacts[idx].pointer_id;
+        for (UINT32 s = 0; s < state->active_slots; ++s) {
+          if (state->slots[s].touchInfo.pointerInfo.pointerId == pid) {
+            state->slots[s] = {};
+            state->has_last_pixel[s] = false;
+            state->last_pixel[s] = {};
+            break;
+          }
+        }
+      }
+    }
+
+    for (UINT32 s = 0; s < state->slots.size(); ++s) {
+      state->slots[s].touchInfo.pointerInfo.pointerFlags &= ~synthetic_touch_edge_flags;
+    }
+    compact_synthetic_touch_slots(*state);
+
+    if (state->active_slots > 0 && !state->shutting_down) {
+      state->repeat_task = task_pool.pushDelayed(
+        repeat_synthetic_touch,
+        synthetic_touch_repeat_interval,
+        std::weak_ptr<synthetic_touch_state_t> {state}
+      ).task_id;
+    }
+  }
+
+#ifdef SUNSHINE_TESTS
+  namespace testing {
+    void set_synthetic_touch_test_hooks(
+      create_synthetic_pointer_device_fn create_fn,
+      inject_synthetic_pointer_input_fn inject_fn,
+      destroy_synthetic_pointer_device_fn destroy_fn
+    ) {
+      std::lock_guard lock {synthetic_touch_hook_mutex()};
+      if (!create_fn && !inject_fn && !destroy_fn) {
+        synthetic_touch_test_api().reset();
+      } else {
+        synthetic_touch_test_api() = synthetic_touch_api_t {create_fn, inject_fn, destroy_fn};
+      }
+    }
+  }  // namespace testing
+#endif
 }  // namespace platf

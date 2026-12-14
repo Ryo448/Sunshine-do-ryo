@@ -82,7 +82,7 @@ jobs:
         run: >-
           ./test_sunshine.exe
           --gtest_color=yes
-          --gtest_filter="CursorShapeTest.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*"
+          --gtest_filter="VelvetMultiTouch*.*:InputPacketValidationTest.*:InputGamepadSessionTest.*:KeyboardPassthroughTest.*:CursorShapeTest.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*"
 
       - name: Stage Artifact
         run: |

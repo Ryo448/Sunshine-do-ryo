@@ -418,6 +418,7 @@ namespace platf {
     constexpr caps_t controller_touch = 0x02;  // Controller touch and motion events
     constexpr caps_t controller_model = 0x04;  ///< Controller arrival uses the high nibble for an optional model.
     constexpr caps_t velvet_local_cursor = 0x00010000u;  ///< Velvet local cursor protocol support.
+    constexpr caps_t velvet_multi_touch = 0x00020000u;  ///< Velvet atomic multi-touch frame v1 support.
   };  // namespace platform_caps
 
   /**
@@ -531,6 +532,31 @@ namespace platf {
     float pressureOrDistance;  ///< Distance for hover and pressure for contact.
     float contactAreaMajor;  ///< Major axis of the reported contact area.
     float contactAreaMinor;  ///< Minor axis of the reported contact area.
+  };
+
+  /**
+   * @brief One normalized contact inside an atomic Velvet multi-touch frame.
+   */
+  struct touch_frame_contact_t {
+    std::uint32_t pointer_id;
+    std::uint8_t state;
+    std::uint16_t rotation;
+    float x;
+    float y;
+    float pressure_or_distance;
+    float contact_area_major;
+    float contact_area_minor;
+  };
+
+  /**
+   * @brief Atomic multi-touch frame delivered to the platform backend.
+   */
+  struct touch_frame_t {
+    bool cancel_all {};
+    std::uint32_t sequence {};
+    std::uint32_t generation {};
+    std::uint32_t timestamp_us {};
+    std::vector<touch_frame_contact_t> contacts;
   };
 
   /**
@@ -1356,6 +1382,16 @@ namespace platf {
    * @param touch The touch event.
    */
   void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch);
+
+  /**
+   * @brief Submit an atomic multi-touch frame to the OS.
+   */
+  void touch_frame_update(client_input_t *input, const touch_port_t &touch_port, const touch_frame_t &frame);
+
+  /**
+   * @brief Check whether this platform supports atomic multi-touch frame submission.
+   */
+  bool supports_atomic_touch_frames();
 
   /**
    * @brief Send a pen event to the OS.
