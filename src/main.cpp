@@ -44,6 +44,7 @@
 #include "process.h"
 #include "system_tray.h"
 #include "upnp.h"
+#include "velvet_clipboard.h"
 #include "video.h"
 
 using namespace std::literals;
@@ -565,6 +566,8 @@ int main(int argc, char *argv[]) {
   task_pool.join();
 
 #ifdef _WIN32
+  velvet_clipboard::shutdown();
+
   // Restore global NVIDIA control panel settings
   if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
     nvprefs_instance.restore_global_profile();

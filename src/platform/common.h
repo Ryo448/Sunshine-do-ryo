@@ -419,6 +419,7 @@ namespace platf {
     constexpr caps_t controller_model = 0x04;  ///< Controller arrival uses the high nibble for an optional model.
     constexpr caps_t velvet_local_cursor = 0x00010000u;  ///< Velvet local cursor protocol support.
     constexpr caps_t velvet_multi_touch = 0x00020000u;  ///< Velvet atomic multi-touch frame v1 support.
+    constexpr caps_t velvet_clipboard_sync = 0x00040000u;  ///< Velvet host-to-client clipboard sync v1 support.
   };  // namespace platform_caps
 
   /**
