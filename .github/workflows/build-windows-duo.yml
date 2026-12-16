@@ -40,6 +40,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-miniupnpc
             mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-nsis
             mingw-w64-ucrt-x86_64-onevpl
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-opus
@@ -110,14 +111,26 @@ jobs:
         run: |
           ./test_sunshine.exe --gtest_color=yes --gtest_filter="VelvetClipboardTest.*:DuoDisplayModeTest.*:VelvetMultiTouch*.*:VelvetCursorProtocol.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*:Duomic*Test.*:DuoInputChannelTest.*:-DuomicBridgeTest.TakesTheBridgeFromAWriterThatHasGone"
 
-      - name: Stage Artifact
+      - name: Package Windows Installer
+        run: |
+          strip --strip-debug build/sunshine.exe
+          makensis -V3 -NOCD packaging/windows/duo-installer.nsi
+
+      - name: Upload Sunshine Duo Installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sunshine-duo-windows-amd64-installer
+          path: build/Sunshine-Duo-Windows-AMD64-installer.exe
+          if-no-files-found: error
+
+      - name: Stage Windows Runtime
         shell: msys2 {0}
         run: |
           mkdir -p artifacts
           cp build/sunshine.exe artifacts/sunshine.exe
           cp -r build/assets artifacts/assets
 
-      - name: Upload Sunshine Duo Binary
+      - name: Upload Windows Runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sunshine-duo-windows-amd64
