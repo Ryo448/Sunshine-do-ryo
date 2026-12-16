@@ -18,6 +18,13 @@ namespace velvet_clipboard {
 
   inline constexpr std::uint32_t host_feature = 0x00040000u;
   inline constexpr std::uint32_t client_feature = 0x00040000u;
+  inline constexpr std::uint32_t paste_feature = 0x00080000u;  ///< Clipboard paste capability in both RTSP feature masks.
+  inline constexpr std::uint32_t paste_input_magic = 0x00005564u;  ///< Encrypted keyboard input event containing UTF-8 text.
+#ifdef _WIN32
+  inline constexpr std::uint32_t host_features = host_feature | paste_feature;  ///< Clipboard capabilities supported by the host.
+#else
+  inline constexpr std::uint32_t host_features = 0u;
+#endif
   inline constexpr std::uint16_t packet_type_clipboard_text = 0x5562u;
   inline constexpr std::uint16_t packet_type_set_clipboard_sync_mode = 0x5563u;
 
@@ -93,6 +100,22 @@ namespace velvet_clipboard {
     payload.insert(payload.end(), bounded.begin(), bounded.end());
     return payload;
   }
+
+  /**
+   * @brief Validate the wire size and C-string safety of client clipboard text.
+   * @param text UTF-8 bytes sent by the client.
+   * @return True if the text fits the packet limit and contains no null bytes.
+   */
+  inline bool valid_paste_text(std::string_view text) noexcept {
+    return !text.empty() && text.size() <= max_text_bytes && text.find('\0') == std::string_view::npos;
+  }
+
+  /**
+   * @brief Write UTF-8 client text into the active Windows session clipboard.
+   * @param text UTF-8 clipboard text with no null bytes.
+   * @return True after publishing the clipboard data and closing the clipboard.
+   */
+  bool write_client_text(std::string_view text);
 
   void acquire_clipboard_sync();
   void release_clipboard_sync();

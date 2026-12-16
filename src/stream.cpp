@@ -1568,7 +1568,9 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext));
+        const bool allow_clipboard_paste = session->config.controlProtocolType == 13 &&
+                                           (velvet_clipboard::host_features & static_cast<std::uint32_t>(session->config.mlFeatureFlags) & velvet_clipboard::paste_feature) != 0;
+        input::passthrough(session->input, std::move(plaintext), allow_clipboard_paste);
       } else {
         server->call(type, session, next_payload, true);
       }
