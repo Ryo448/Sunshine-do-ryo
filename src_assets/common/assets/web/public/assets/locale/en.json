@@ -490,6 +490,8 @@
     "virtual_sink": "Virtual Sink",
     "virtual_sink_desc": "Manually specify a virtual audio device to use. If unset, the device is chosen automatically. We strongly recommend leaving this field blank to use automatic device selection!",
     "virtual_sink_placeholder": "Steam Streaming Speakers",
+    "remote_microphone_device": "Remote microphone device",
+    "remote_microphone_device_desc": "Name or device ID of a dedicated virtual playback device. With VB-CABLE, enter the full name of CABLE Input and select CABLE Output as the microphone in your Windows app. Keep the field empty to disable remote microphone support.",
     "vt_coder": "VideoToolbox Coder",
     "vt_realtime": "VideoToolbox Realtime Encoding",
     "wan_encryption_mode": "WAN Encryption Mode",

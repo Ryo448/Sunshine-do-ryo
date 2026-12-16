@@ -916,6 +916,15 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### remote_microphone_device
+
+On Windows, set this to the exact playback device name or device ID of a dedicated virtual audio cable.
+For [VB-CABLE](https://vb-audio.com/Cable/), use the full name of **CABLE Input** under Windows sound output settings.
+In the app that needs a microphone, select **CABLE Output** as its microphone.
+Keep this cable separate from the playback device used for the host's streamed audio.
+Use the Android client's in-stream microphone settings to begin sharing.
+An empty value disables remote microphone support.
+
 ### install_steam_audio_drivers
 
 <table>

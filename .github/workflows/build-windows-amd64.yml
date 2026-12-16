@@ -83,7 +83,7 @@ jobs:
         run: >-
           ./test_sunshine.exe
           --gtest_color=yes
-          --gtest_filter="VelvetClipboardTest.*:VelvetMultiTouch*.*:InputPacketValidationTest.*:InputGamepadSessionTest.*:KeyboardPassthroughTest.*:CursorShapeTest.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*"
+          --gtest_filter="RemoteMicrophoneTest.*:VelvetClipboardTest.*:VelvetMultiTouch*.*:InputPacketValidationTest.*:InputGamepadSessionTest.*:KeyboardPassthroughTest.*:CursorShapeTest.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*"
 
       - name: Package Windows Installer
         run: |

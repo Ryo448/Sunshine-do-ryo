@@ -31,6 +31,7 @@ extern "C" {
 #include "nvhttp.h"
 #include "rtsp.h"
 #include "stream.h"
+#include "remote_microphone.h"
 #include "sync.h"
 #include "velvet_clipboard.h"
 #include "velvet_multitouch.h"
@@ -897,7 +898,8 @@ namespace rtsp_stream {
 
     // Tell the client about our supported features
     const auto atomic_touch_feature = platf::supports_atomic_touch_frames() ? velvet_multitouch::host_feature : 0U;
-    ss << "a=x-ss-general.featureFlags:" << (platf::get_capabilities() | platf::platform_caps::controller_model | platf::platform_caps::velvet_local_cursor | atomic_touch_feature | velvet_clipboard::host_features) << std::endl;
+    const auto microphone_feature = remote_microphone::available(config::audio.remote_microphone_device) ? remote_microphone::host_feature : 0U;
+    ss << "a=x-ss-general.featureFlags:" << (platf::get_capabilities() | platf::platform_caps::controller_model | platf::platform_caps::velvet_local_cursor | atomic_touch_feature | velvet_clipboard::host_features | microphone_feature) << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

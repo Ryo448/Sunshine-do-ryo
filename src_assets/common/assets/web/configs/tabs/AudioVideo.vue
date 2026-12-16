@@ -57,6 +57,14 @@ const config = ref(props.config)
           <div class="form-text">{{ $t('config.virtual_sink_desc') }}</div>
         </div>
 
+        <div class="mb-3">
+          <label for="remote_microphone_device" class="form-label">{{ $t('config.remote_microphone_device') }}</label>
+          <input type="text" class="form-control" id="remote_microphone_device"
+                 placeholder="CABLE Input (VB-Audio Virtual Cable)"
+                 v-model="config.remote_microphone_device" />
+          <div class="form-text">{{ $t('config.remote_microphone_device_desc') }}</div>
+        </div>
+
         <!-- Install Steam Audio Drivers -->
         <Checkbox class="mb-3"
                   id="install_steam_audio_drivers"

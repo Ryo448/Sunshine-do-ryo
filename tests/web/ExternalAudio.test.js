@@ -39,6 +39,7 @@ describe('externally managed audio configuration', () => {
     expect(wrapper.findAll('input').map(input => input.attributes('id'))).toEqual([
       'audio_sink',
       'virtual_sink',
+      'remote_microphone_device',
       'install_steam_audio_drivers',
       'stream_audio',
       'external_audio',
@@ -55,12 +56,13 @@ describe('externally managed audio configuration', () => {
   it.each(['linux', 'freebsd', 'macos'])('keeps the Windows-only option hidden on %s', platform => {
     const { wrapper } = mountAudioVideo(platform)
     expect(wrapper.find('#external_audio').exists()).toBe(false)
+    expect(wrapper.find('#remote_microphone_device').exists()).toBe(false)
     expect(wrapper.find('#stream_audio').exists()).toBe(true)
     wrapper.unmount()
   })
 
   it('provides the standard documentation table and a working configuration shortcut', () => {
-    const section = configDocumentation.split('### external_audio\n')[1].split('\n### ')[0]
+    const section = configDocumentation.replace(/\r\n/g, '\n').split('### external_audio\n')[1].split('\n### ')[0]
     // Doxygen emits configuration headings as h2 and gives tables this class.
     document.body.innerHTML = '<input id="host-authority" value="localhost:47990">'
       + '<h2>external_audio</h2>' + section.replace('<table>', '<table class="doxtable">')
@@ -78,4 +80,15 @@ describe('externally managed audio configuration', () => {
     button.click()
     expect(open).toHaveBeenCalledWith('https://localhost:47990/config/#external_audio', '_blank', 'noopener')
   })
+})
+
+it('keeps the Windows remote microphone destination separate from the audio sink', async () => {
+  const { wrapper, config } = mountAudioVideo('windows')
+  const endpoint = 'CABLE Input (VB-Audio Virtual Cable)'
+  expect(config.remote_microphone_device).toBe('')
+  await wrapper.get('#remote_microphone_device').setValue(endpoint)
+  expect(config.remote_microphone_device).toBe(endpoint)
+  expect(config.audio_sink).toBe('')
+  expect(config.virtual_sink).toBe('')
+  wrapper.unmount()
 })

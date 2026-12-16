@@ -245,6 +245,7 @@
         const options = [];
         this.tabs.forEach(tab => {
           Object.keys(tab.options).forEach(key => {
+            if (key === 'remote_microphone_device' && this.platform !== 'windows') return;
             options.push({
               key: key,
               label: key.replaceAll('_', ' ').replaceAll(/\b\w/g, l => l.toUpperCase()),

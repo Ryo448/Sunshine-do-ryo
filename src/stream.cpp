@@ -36,6 +36,7 @@
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
+#include "remote_microphone.h"
 #include "utility.h"
 #include "velvet_clipboard.h"
 #include "velvet_multitouch.h"
@@ -586,6 +587,9 @@ namespace stream {
       std::chrono::steady_clock::time_point last_cursor_poll {};  ///< Timestamp of the previous host cursor poll.
       std::atomic<bool> clipboard_sync_mode {false};  ///< Whether Velvet host-to-client clipboard sync is enabled for this session.
       std::uint64_t last_clipboard_seq {0};  ///< Last clipboard snapshot sequence delivered to this session.
+#ifdef _WIN32
+      std::unique_ptr<remote_microphone::receiver_t> microphone;  ///< Remote microphone receiver for this peer.
+#endif
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     /**
@@ -1009,6 +1013,23 @@ namespace stream {
    * @param reinjected `true` if this message is being reprocessed after decryption.
    */
   void control_server_t::call(std::uint16_t type, session_t *session, const std::string_view &payload, bool reinjected) {
+    if (type == remote_microphone::packet_type) {
+#ifdef _WIN32
+      const bool decrypted_v2 = reinjected && (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2);
+      if (remote_microphone::allowed(session->config.mlFeatureFlags, session->config.controlProtocolType, decrypted_v2) &&
+          !config::audio.remote_microphone_device.empty()) {
+        remote_microphone::frame_t frame {};
+        if (remote_microphone::parse({reinterpret_cast<const unsigned char *>(payload.data()), payload.size()}, frame)) {
+          if (!session->control.microphone) {
+            session->control.microphone = std::make_unique<remote_microphone::receiver_t>(config::audio.remote_microphone_device);
+          }
+          session->control.microphone->submit(frame);
+        }
+      }
+#endif
+      return;
+    }
+
     // If we are using the encrypted control stream protocol, drop any messages that come off the wire unencrypted
     if (session->config.controlProtocolType == 13 && !reinjected && type != packetTypes[IDX_ENCRYPTED]) {
       BOOST_LOG(error) << "Dropping unencrypted message on encrypted control stream: "sv << util::hex(type).to_string_view();
@@ -2811,6 +2832,9 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
+#ifdef _WIN32
+      session.control.microphone.reset();
+#endif
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       set_session_local_cursor_mode(&session, false);
