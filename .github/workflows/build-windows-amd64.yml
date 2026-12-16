@@ -36,6 +36,7 @@ jobs:
             mingw-w64-ucrt-x86_64-MinHook
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-nsis
             mingw-w64-ucrt-x86_64-onevpl
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-opus
@@ -75,7 +76,7 @@ jobs:
             -DSUNSHINE_PUBLISHER_NAME="LizardByte" \
             -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev" \
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://app.lizardbyte.dev/support"
-          ninja -C build sunshine web-ui test_sunshine
+          ninja -C build sunshine web-ui test_sunshine sunshinesvc dxgi-info audio-info
 
       - name: Run Velvet Local Cursor and Protocol Tests
         working-directory: build/tests
@@ -84,13 +85,26 @@ jobs:
           --gtest_color=yes
           --gtest_filter="VelvetClipboardTest.*:VelvetMultiTouch*.*:InputPacketValidationTest.*:InputGamepadSessionTest.*:KeyboardPassthroughTest.*:CursorShapeTest.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*"
 
-      - name: Stage Artifact
+      - name: Package Windows Installer
+        run: |
+          cpack -G NSIS --config build/CPackConfig.cmake \
+            -D CPACK_PACKAGE_FILE_NAME=Sunshine-Windows-AMD64-installer
+
+      - name: Upload Windows Installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sunshine-windows-amd64-installer
+          path: build/cpack_artifacts/Sunshine-Windows-AMD64-installer.exe
+          if-no-files-found: error
+
+      - name: Stage Windows Runtime
+        shell: msys2 {0}
         run: |
           mkdir -p artifacts
           cp build/sunshine.exe artifacts/sunshine.exe
           cp -r build/assets artifacts/assets
 
-      - name: Upload Windows Binary
+      - name: Upload Windows Runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sunshine-windows-amd64
