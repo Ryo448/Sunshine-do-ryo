@@ -50,8 +50,11 @@ namespace input {
 
   /**
    * @brief Queue a raw input message for platform passthrough.
+   * @param input Input session that owns the queue.
+   * @param input_data Raw input packet.
+   * @param allow_clipboard_paste Whether the encrypted session negotiated clipboard paste.
    */
-  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data);
+  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, bool allow_clipboard_paste = false);
 
   /**
    * @brief Initialize global input resources and platform backends.

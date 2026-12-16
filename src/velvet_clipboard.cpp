@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -32,6 +33,35 @@ namespace velvet_clipboard {
 #ifdef _WIN32
   namespace {
 
+    /**
+     * @brief Identify clipboard entries installed by a client paste request.
+     */
+    UINT client_text_format() {
+      static const UINT format = RegisterClipboardFormatW(L"Velvet Client Clipboard Text");
+      return format;
+    }
+
+    /**
+     * @brief Allocate a movable data block that can be transferred to the Windows clipboard.
+     * @param data Bytes to copy.
+     * @param size Number of bytes to copy.
+     * @return Clipboard data handle, or null if allocation failed.
+     */
+    HGLOBAL make_clipboard_data(const void *data, std::size_t size) {
+      const HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, size);
+      if (!handle) {
+        return nullptr;
+      }
+      void *memory = GlobalLock(handle);
+      if (!memory) {
+        GlobalFree(handle);
+        return nullptr;
+      }
+      std::memcpy(memory, data, size);
+      GlobalUnlock(handle);
+      return handle;
+    }
+
     enum class read_status_e {
       unavailable_transient,
       no_text,
@@ -46,7 +76,9 @@ namespace velvet_clipboard {
         CloseClipboard();
       });
 
-      if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+      // A client paste should never be sent back through host clipboard synchronization.
+      const UINT source_format = client_text_format();
+      if ((source_format != 0 && IsClipboardFormatAvailable(source_format)) || !IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         return read_status_e::no_text;
       }
 
@@ -239,6 +271,81 @@ namespace velvet_clipboard {
 
   }  // namespace
 
+  bool write_client_text(std::string_view text) {
+    if (!valid_paste_text(text)) {
+      return false;
+    }
+
+    const int length = static_cast<int>(text.size());
+    const int wide_length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), length, nullptr, 0);
+    if (wide_length <= 0) {
+      return false;
+    }
+    std::wstring wide_text(static_cast<std::size_t>(wide_length), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), length, wide_text.data(), wide_length) != wide_length) {
+      return false;
+    }
+
+    // CF_UNICODETEXT uses CRLF for line endings, including text sent by Linux and macOS.
+    std::wstring clipboard_text;
+    clipboard_text.reserve(wide_text.size());
+    for (std::size_t i = 0; i < wide_text.size(); ++i) {
+      if (wide_text[i] == L'\n' && (i == 0 || wide_text[i - 1] != L'\r')) {
+        clipboard_text.push_back(L'\r');
+      }
+      clipboard_text.push_back(wide_text[i]);
+    }
+
+    const UINT format = client_text_format();
+    if (!format) {
+      return false;
+    }
+    const std::uint8_t client_paste = 1;
+    HGLOBAL marker = make_clipboard_data(&client_paste, sizeof(client_paste));
+    HGLOBAL data = make_clipboard_data(clipboard_text.c_str(), (clipboard_text.size() + 1) * sizeof(wchar_t));
+    auto free_data = util::fail_guard([&]() {
+      if (marker) {
+        GlobalFree(marker);
+      }
+      if (data) {
+        GlobalFree(data);
+      }
+    });
+    if (!marker || !data) {
+      return false;
+    }
+
+    platf::syncThreadDesktop();
+    // An explicit owner is required so SetClipboardData can follow EmptyClipboard.
+    const HWND owner = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    if (!owner) {
+      return false;
+    }
+    auto destroy_owner = util::fail_guard([owner]() {
+      DestroyWindow(owner);
+    });
+
+    constexpr int open_attempts = 4;
+    for (int attempt = 1; !OpenClipboard(owner); ++attempt) {
+      if (attempt == open_attempts) {
+        return false;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    auto close_clipboard = util::fail_guard([]() {
+      CloseClipboard();
+    });
+    if (!EmptyClipboard() || !SetClipboardData(format, marker)) {
+      return false;
+    }
+    marker = nullptr;
+    if (!SetClipboardData(CF_UNICODETEXT, data)) {
+      return false;
+    }
+    data = nullptr;
+    return true;
+  }
+
   void acquire_clipboard_sync() {
     monitor().acquire();
   }
@@ -260,6 +367,10 @@ namespace velvet_clipboard {
   }
 
 #else
+
+  bool write_client_text(std::string_view) {
+    return false;
+  }
 
   void acquire_clipboard_sync() {}
 

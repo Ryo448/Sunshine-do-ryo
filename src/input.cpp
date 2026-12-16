@@ -37,6 +37,7 @@ extern "C" {
 #include "platform/virtualhid_input.h"
 #include "thread_pool.h"
 #include "utility.h"
+#include "velvet_clipboard.h"
 #include "velvet_multitouch.h"
 
 // Win32 WHEEL_DELTA constant
@@ -1345,6 +1346,29 @@ namespace input {
   }
 
   /**
+   * @brief Install client clipboard text, then send Ctrl+V in input queue order.
+   * @param input Input session issuing the paste shortcut.
+   * @param text Text to install in the host clipboard.
+   */
+  void paste_client_clipboard(std::shared_ptr<input_t> &input, std::string_view text) {
+    if (!config::input.keyboard) {
+      return;
+    }
+    if (!velvet_clipboard::write_client_text(text)) {
+      BOOST_LOG(warning) << "Could not write client clipboard text for paste"sv;
+      return;
+    }
+
+    NV_KEYBOARD_PACKET paste {};
+    paste.header.magic = util::endian::little<std::uint32_t>(KEY_DOWN_EVENT_MAGIC);
+    paste.keyCode = util::endian::little<std::uint16_t>(0x8056);  // Normalized Windows V key.
+    paste.modifiers = MODIFIER_CTRL;
+    passthrough(input, &paste);
+    paste.header.magic = util::endian::little<std::uint32_t>(KEY_UP_EVENT_MAGIC);
+    passthrough(input, &paste);
+  }
+
+  /**
    * @brief Called to pass a vertical scroll message the platform backend.
    * @param input The input context pointer.
    * @param packet The scroll packet.
@@ -1936,6 +1960,12 @@ namespace input {
         return validate_fixed_input_packet<NV_KEYBOARD_PACKET>(packet, declared_size);
       case UTF8_TEXT_EVENT_MAGIC:
         return declared_size - sizeof(header.magic) <= UTF8_TEXT_EVENT_MAX_COUNT;
+      case velvet_clipboard::paste_input_magic:
+        {
+          const auto text = packet.subspan(sizeof(header));
+          return declared_size == packet.size() - sizeof(header.size) &&
+                 velvet_clipboard::valid_paste_text({reinterpret_cast<const char *>(text.data()), text.size()});
+        }
       case MULTI_CONTROLLER_MAGIC_GEN5:
         return validate_fixed_input_packet<NV_MULTI_CONTROLLER_PACKET>(packet, declared_size);
       case SS_TOUCH_MAGIC:
@@ -2350,6 +2380,12 @@ namespace input {
       case UTF8_TEXT_EVENT_MAGIC:
         passthrough(static_cast<const NV_UNICODE_PACKET *>(static_cast<const void *>(payload)));
         break;
+      case velvet_clipboard::paste_input_magic:
+        {
+          const auto *text = reinterpret_cast<const char *>(entry.data() + sizeof(NV_INPUT_HEADER));
+          paste_client_clipboard(input, {text, entry.size() - sizeof(NV_INPUT_HEADER)});
+          break;
+        }
       case MULTI_CONTROLLER_MAGIC_GEN5:
         passthrough(input, (PNV_MULTI_CONTROLLER_PACKET) payload);
         break;
@@ -2406,8 +2442,9 @@ namespace input {
    * @brief Called on the control stream thread to queue an input message.
    * @param input The input context pointer.
    * @param input_data The input message.
+   * @param allow_clipboard_paste Whether the encrypted session negotiated clipboard paste.
    */
-  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data) {
+  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, bool allow_clipboard_paste) {
     NV_INPUT_HEADER header {};
     if (!validate_input_packet(input_data, &header)) {
       if (input_data.size() >= sizeof(header)) {
@@ -2423,6 +2460,9 @@ namespace input {
     }
 
     const auto magic = util::endian::little(header.magic);
+    if (magic == velvet_clipboard::paste_input_magic && !allow_clipboard_paste) {
+      return;
+    }
     bool schedule_task = false;
     {
       std::lock_guard lock {input->input_queue_lock};
