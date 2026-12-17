@@ -99,12 +99,22 @@ TEST(DuomicWebRtcBridgeTest, StopsCleanlyAndWritesMonotonicSilenceWhenActive) {
     offer.type = webrtc_mic::client_signal_type_e::offer;
     offer.sid = 9u;
     offer.sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+                "a=group:BUNDLE 0\r\n"
                 "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
                 "c=IN IP4 0.0.0.0\r\n"
-                "a=rtpmap:111 opus/48000/2\r\n"
-                "a=fmtp:111 minptime=10;useinbandfec=1\r\n"
+                "a=rtcp:9 IN IP4 0.0.0.0\r\n"
+                "a=ice-ufrag:testufrag1\r\n"
+                "a=ice-pwd:testpassword1234567890abcd\r\n"
+                "a=ice-options:trickle\r\n"
+                "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n"
+                "a=setup:actpass\r\n"
+                "a=mid:0\r\n"
                 "a=sendonly\r\n"
-                "a=mid:0\r\n";
+                "a=rtcp-mux\r\n"
+                "a=rtpmap:111 opus/48000/2\r\n"
+                "a=rtcp-fb:111 transport-cc\r\n"
+                "a=fmtp:111 minptime=10;useinbandfec=1\r\n"
+                "a=ssrc:12345678 cname:testmic\r\n";
     mic.handle_signal(offer);
 
     // Wait up to 400 ms so the 20 ms monotonic writer writes multiple clean 960-sample slots.
