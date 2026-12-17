@@ -75,6 +75,9 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_vram.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_ram.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/audio.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/webrtc_mic_dsp.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/webrtc_mic_loader.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/webrtc_mic_loader.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.h"
         ${NVPREFS_FILES})
@@ -102,6 +105,7 @@ list(PREPEND PLATFORM_LIBRARIES
         shlwapi
         synchronization.lib
         userenv
+        winmm
         ws2_32
         wsock32
 )

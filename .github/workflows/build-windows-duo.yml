@@ -53,6 +53,46 @@ jobs:
         with:
           node-version: 'lts/*'
 
+      - name: Fetch Prebuilt libwebrtc and Build sunshine_webrtc_mic.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $prebuiltDir = "$env:GITHUB_WORKSPACE\.webrtc-prebuilt"
+          $zipPath = "$env:RUNNER_TEMP\webrtc-win-x64-release.zip"
+          $expectedHash = "464C2AFF2FF84F78E08C205A21CFF82EF093A2532CF0BD800BB34347A0F0360C"
+          $url = "https://github.com/livekit/rust-sdks/releases/download/webrtc-a6e4448/webrtc-win-x64-release.zip"
+
+          if (-not (Test-Path "$prebuiltDir\win-x64-release\lib\webrtc.lib")) {
+            New-Item -ItemType Directory -Force -Path $prebuiltDir | Out-Null
+            Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "libwebrtc SHA256 mismatch: expected $expectedHash got $actualHash"
+            }
+            tar -xf $zipPath -C $prebuiltDir
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsInstall) {
+            throw "Visual Studio x64 C++ build tools not found"
+          }
+          $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+          $buildDir = "$env:GITHUB_WORKSPACE\webrtc_mic_dll_build"
+          $srcDir = "$env:GITHUB_WORKSPACE\webrtc_mic_dll"
+          $sdkDir = "$prebuiltDir\win-x64-release"
+
+          cmd.exe /c "`"$vcvars`" && cmake -B `"$buildDir`" -S `"$srcDir`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBRTC_PREBUILT_DIR=`"$sdkDir`" && cmake --build `"$buildDir`" --target sunshine_webrtc_mic"
+          if ($LASTEXITCODE -ne 0) {
+            throw "sunshine_webrtc_mic.dll build failed with exit code $LASTEXITCODE"
+          }
+
+          $dllPath = Join-Path $buildDir "sunshine_webrtc_mic.dll"
+          if (-not (Test-Path $dllPath)) {
+            throw "Missing built DLL at $dllPath"
+          }
+          echo "WEBRTC_MIC_DLL=$dllPath" >> $env:GITHUB_ENV
+
       - name: NodeJS Path
         shell: pwsh
         run: |
@@ -84,6 +124,9 @@ jobs:
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/DuoStream/Duo/issues"
 
           ninja -C build sunshine web-ui test_sunshine
+          WEBRTC_MIC_DLL_MSYS=$(cygpath "$WEBRTC_MIC_DLL")
+          cp "$WEBRTC_MIC_DLL_MSYS" build/sunshine_webrtc_mic.dll
+          cp "$WEBRTC_MIC_DLL_MSYS" build/tests/sunshine_webrtc_mic.dll
 
       - name: Check Windows linkage
         shell: msys2 {0}
@@ -109,7 +152,7 @@ jobs:
         shell: msys2 {0}
         working-directory: build/tests
         run: |
-          ./test_sunshine.exe --gtest_color=yes --gtest_filter="VelvetClipboardTest.*:DuoDisplayModeTest.*:VelvetMultiTouch*.*:VelvetCursorProtocol.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*:Duomic*Test.*:DuoInputChannelTest.*:-DuomicBridgeTest.TakesTheBridgeFromAWriterThatHasGone"
+          ./test_sunshine.exe --gtest_color=yes --gtest_filter="WebRtcMicProtocolTest.*:WebRtcMicDspTest.*:DuomicWebRtcBridgeTest.*:VelvetClipboardTest.*:DuoDisplayModeTest.*:VelvetMultiTouch*.*:VelvetCursorProtocol.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*:Duomic*Test.*:DuoInputChannelTest.*:-DuomicBridgeTest.TakesTheBridgeFromAWriterThatHasGone"
 
       - name: Package Windows Installer
         run: |
@@ -128,6 +171,7 @@ jobs:
         run: |
           mkdir -p artifacts
           cp build/sunshine.exe artifacts/sunshine.exe
+          cp build/sunshine_webrtc_mic.dll artifacts/sunshine_webrtc_mic.dll
           cp -r build/assets artifacts/assets
 
       - name: Upload Windows Runtime

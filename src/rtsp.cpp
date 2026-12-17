@@ -24,6 +24,9 @@ extern "C" {
 // local includes
 #include "config.h"
 #include "duomic.h"
+#ifdef _WIN32
+  #include "platform/windows/webrtc_mic_loader.h"
+#endif
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
@@ -881,8 +884,14 @@ namespace rtsp_stream {
     // Tell the client about our supported features. The microphone is offered only when there is a Duo
     // session waiting to receive one, so that a client is never handed audio this host has nowhere to take.
     const auto microphone_feature = duomic::available() ? duomic::host_feature : 0U;
+#ifdef _WIN32
+    const auto webrtc_mic_feature =
+      (microphone_feature != 0U && webrtc_mic::runtime_available()) ? webrtc_mic::host_feature : 0U;
+#else
+    const auto webrtc_mic_feature = 0U;
+#endif
     const auto atomic_touch_feature = platf::supports_atomic_touch_frames() ? velvet_multitouch::host_feature : 0U;
-    ss << "a=x-ss-general.featureFlags:" << ((uint32_t) platf::get_capabilities() | microphone_feature | velvet_cursor::host_feature | atomic_touch_feature | velvet_clipboard::host_features) << std::endl;
+    ss << "a=x-ss-general.featureFlags:" << ((uint32_t) platf::get_capabilities() | microphone_feature | webrtc_mic_feature | velvet_cursor::host_feature | atomic_touch_feature | velvet_clipboard::host_features) << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

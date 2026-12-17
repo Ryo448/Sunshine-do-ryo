@@ -13,12 +13,14 @@
 #define SRC_DUOMIC_H_
 
 // standard includes
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 
 // local includes
 #include "duomic_protocol.h"
+#include "webrtc_mic_protocol.h"
 
 namespace duomic {
   /**
@@ -71,6 +73,50 @@ namespace duomic {
   private:
     struct impl_t;  ///< The bridge's own state, kept out of this header so that the bridge's platform details stay inside it.
     std::unique_ptr<impl_t> state;  ///< This bridge's state, made with the bridge and destroyed with it.
+  };
+
+  /**
+   * @brief Receive one client's WebRTC + Opus microphone track via libwebrtc/NetEq and feed Duo's DMC3 bridge at a steady 20 ms cadence.
+   */
+  class webrtc_microphone_t {
+  public:
+    /**
+     * @brief Callback invoked to send encrypted `0x5513` JSON signaling back to the client.
+     */
+    using signal_sender_t = std::function<void(std::string)>;
+
+    /**
+     * @brief Bind to the Duo bridge for this Windows session (or an explicit mapping name for tests).
+     *
+     * @param signal_sender Thread-safe callback delivering outbound `0x5513` JSON strings.
+     * @param mapping_name Empty in production (`Global\DuoMic.Sunshine.<sid>`), or an explicit mapping name in tests.
+     */
+    explicit webrtc_microphone_t(signal_sender_t signal_sender, std::string mapping_name = {});
+    ~webrtc_microphone_t();
+
+    webrtc_microphone_t(const webrtc_microphone_t &) = delete;
+    webrtc_microphone_t &operator=(const webrtc_microphone_t &) = delete;
+
+    /**
+     * @brief Process a validated client-to-host WebRTC signaling message (`0x5512`).
+     * @param signal Parsed signaling message.
+     */
+    void handle_signal(const webrtc_mic::client_signal_t &signal);
+
+    /**
+     * @brief Stop WebRTC reception and immediately release the DMC3 writer claim.
+     */
+    void stop();
+
+    /**
+     * @brief Return whether a WebRTC session is currently active or negotiating.
+     * @return True when bound to a non-zero session ID.
+     */
+    bool active() const noexcept;
+
+  private:
+    struct impl_t;  ///< libwebrtc/NetEq session, signaling worker, and high-res 20 ms bridge writer.
+    std::unique_ptr<impl_t> state;  ///< Receiver implementation.
   };
 }  // namespace duomic
 
