@@ -4,6 +4,13 @@ install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
 # Hardening: include zlib1.dll (loaded via LoadLibrary() in openssl's libcrypto.a)
 install(FILES "${ZLIB}" DESTINATION "." COMPONENT application)
 
+# Optional standalone MSVC-built libwebrtc + NetEq helper DLL
+set(SUNSHINE_WEBRTC_MIC_DLL "" CACHE FILEPATH "Path to sunshine_webrtc_mic.dll built from webrtc_mic_dll")
+if(SUNSHINE_WEBRTC_MIC_DLL AND EXISTS "${SUNSHINE_WEBRTC_MIC_DLL}")
+    install(FILES "${SUNSHINE_WEBRTC_MIC_DLL}" DESTINATION "." COMPONENT application)
+    file(COPY "${SUNSHINE_WEBRTC_MIC_DLL}" DESTINATION "${CMAKE_BINARY_DIR}")
+endif()
+
 # ARM64: include minhook-detours DLL (shared library for ARM64)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64" AND DEFINED _MINHOOK_DLL)
     install(FILES "${_MINHOOK_DLL}" DESTINATION "." COMPONENT application)

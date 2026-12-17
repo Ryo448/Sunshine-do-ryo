@@ -32,6 +32,9 @@ extern "C" {
 #include "rtsp.h"
 #include "stream.h"
 #include "remote_microphone.h"
+#ifdef _WIN32
+  #include "platform/windows/webrtc_mic_loader.h"
+#endif
 #include "sync.h"
 #include "velvet_clipboard.h"
 #include "velvet_multitouch.h"
@@ -899,7 +902,16 @@ namespace rtsp_stream {
     // Tell the client about our supported features
     const auto atomic_touch_feature = platf::supports_atomic_touch_frames() ? velvet_multitouch::host_feature : 0U;
     const auto microphone_feature = remote_microphone::available(config::audio.remote_microphone_device) ? remote_microphone::host_feature : 0U;
-    ss << "a=x-ss-general.featureFlags:" << (platf::get_capabilities() | platf::platform_caps::controller_model | platf::platform_caps::velvet_local_cursor | atomic_touch_feature | velvet_clipboard::host_features | microphone_feature) << std::endl;
+#ifdef _WIN32
+    const auto webrtc_mic_feature =
+      (microphone_feature != 0U && webrtc_mic::runtime_available()) ? webrtc_mic::host_feature : 0U;
+#else
+    const auto webrtc_mic_feature = 0U;
+#endif
+    ss << "a=x-ss-general.featureFlags:"
+       << (platf::get_capabilities() | platf::platform_caps::controller_model | platf::platform_caps::velvet_local_cursor |
+           atomic_touch_feature | velvet_clipboard::host_features | microphone_feature | webrtc_mic_feature)
+       << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

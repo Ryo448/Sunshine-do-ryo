@@ -7,9 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <future>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <utility>
@@ -40,6 +43,7 @@
 #include "utility.h"
 #include "velvet_clipboard.h"
 #include "velvet_multitouch.h"
+#include "webrtc_mic_protocol.h"
 
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
 constexpr int IDX_START_B = 1;  ///< Control-stream message index for the second stream-start packet.
@@ -517,6 +521,19 @@ namespace stream {
   /**
    * @brief Runtime state for one audio/video streaming session.
    */
+#ifdef _WIN32
+  /**
+   * @brief Thread-safe queue of outbound encrypted WebRTC microphone signaling messages for a session.
+   */
+  struct webrtc_mic_outbox_t {
+    std::mutex mutex;  ///< Protects `messages` across the libwebrtc signaling thread and controlBroadcast.
+    std::deque<std::string> messages;  ///< Pending `0x5513` JSON payloads.
+  };
+#endif
+
+  /**
+   * @brief Per-client streaming session state shared across RTSP, control, and media workers.
+   */
   struct session_t {
     session_t() = default;
 
@@ -589,6 +606,8 @@ namespace stream {
       std::uint64_t last_clipboard_seq {0};  ///< Last clipboard snapshot sequence delivered to this session.
 #ifdef _WIN32
       std::unique_ptr<remote_microphone::receiver_t> microphone;  ///< Remote microphone receiver for this peer.
+      std::shared_ptr<webrtc_mic_outbox_t> webrtc_mic_outbox {std::make_shared<webrtc_mic_outbox_t>()};  ///< Outbound WebRTC mic signal queue.
+      std::unique_ptr<remote_microphone::webrtc_receiver_t> webrtc_microphone;  ///< WebRTC + NetEq remote microphone receiver for this peer.
 #endif
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
@@ -596,6 +615,10 @@ namespace stream {
      * @brief Release any active local cursor video suppression when the session is destroyed.
      */
     ~session_t() {
+#ifdef _WIN32
+      control.webrtc_microphone.reset();
+      control.microphone.reset();
+#endif
       if (control.local_cursor_mode.exchange(false, std::memory_order_acq_rel)) {
         decrement_local_cursor_suppression();
       }
@@ -879,6 +902,67 @@ namespace stream {
     return 0;
   }
 
+#ifdef _WIN32
+  /**
+   * @brief Send one serialized `0x5513` WebRTC microphone JSON signaling message over the encrypted control stream.
+   */
+  int send_webrtc_mic_signal(session_t *session, std::string_view json_payload) {
+    if (!session || !session->control.peer || !session->broadcast_ref) {
+      return -1;
+    }
+    if (json_payload.empty() || json_payload.size() > webrtc_mic::max_signal_bytes) {
+      BOOST_LOG(warning) << "Refusing to send invalid WebRTC mic signal size: "sv << json_payload.size();
+      return -1;
+    }
+
+    std::vector<std::uint8_t> plaintext(sizeof(control_header_v2) + json_payload.size());
+    control_header_v2 header {};
+    header.type = util::endian::little<std::uint16_t>(webrtc_mic::packet_type_host_signal);
+    header.payloadLength = util::endian::little<std::uint16_t>(static_cast<std::uint16_t>(json_payload.size()));
+    std::memcpy(plaintext.data(), &header, sizeof(header));
+    std::memcpy(plaintext.data() + sizeof(header), json_payload.data(), json_payload.size());
+
+    std::vector<std::uint8_t> encrypted_payload;
+    const auto payload = encode_control(
+      session,
+      std::string_view {reinterpret_cast<const char *>(plaintext.data()), plaintext.size()},
+      encrypted_payload
+    );
+    if (payload.empty()) {
+      return -1;
+    }
+
+    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+      TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
+      BOOST_LOG(warning) << "Couldn't send WebRTC microphone signal to ["sv << addr << ':' << port << ']';
+      return -1;
+    }
+
+    session->broadcast_ref->control_server.flush();
+    return 0;
+  }
+
+  /**
+   * @brief Drain queued WebRTC microphone signaling messages for a session.
+   * @return True when any WebRTC mic session is active or signaling messages remain queued.
+   */
+  bool poll_and_send_webrtc_mic_signals(session_t *session) {
+    if (!session || !session->control.webrtc_mic_outbox) {
+      return false;
+    }
+    std::deque<std::string> pending;
+    {
+      std::lock_guard lock {session->control.webrtc_mic_outbox->mutex};
+      pending.swap(session->control.webrtc_mic_outbox->messages);
+    }
+    const bool sent_any = !pending.empty();
+    for (const auto &msg : pending) {
+      send_webrtc_mic_signal(session, msg);
+    }
+    return sent_any || (session->control.webrtc_microphone && session->control.webrtc_microphone->active());
+  }
+#endif
+
   /**
    * @brief Poll for new host clipboard text and send a 0x5562 packet when sequence advances.
    */
@@ -1013,11 +1097,49 @@ namespace stream {
    * @param reinjected `true` if this message is being reprocessed after decryption.
    */
   void control_server_t::call(std::uint16_t type, session_t *session, const std::string_view &payload, bool reinjected) {
+    if (type == webrtc_mic::packet_type_client_signal) {
+#ifdef _WIN32
+      const bool decrypted_v2 = reinjected && (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2);
+      if (webrtc_mic::allowed(session->config.mlFeatureFlags, session->config.controlProtocolType, decrypted_v2) &&
+          !config::audio.remote_microphone_device.empty()) {
+        webrtc_mic::client_signal_t sig;
+        if (webrtc_mic::parse_client_signal(payload, sig)) {
+          if (sig.type == webrtc_mic::client_signal_type_e::stop) {
+            if (session->control.webrtc_microphone) {
+              session->control.webrtc_microphone->handle_signal(sig);
+              session->control.webrtc_microphone.reset();
+            }
+          } else {
+            if (!session->control.webrtc_microphone && sig.type == webrtc_mic::client_signal_type_e::offer) {
+              session->control.microphone.reset();
+              auto outbox = session->control.webrtc_mic_outbox;
+              session->control.webrtc_microphone = std::make_unique<remote_microphone::webrtc_receiver_t>(
+                config::audio.remote_microphone_device,
+                [outbox](std::string msg) {
+                  if (!outbox) {
+                    return;
+                  }
+                  std::lock_guard lock {outbox->mutex};
+                  outbox->messages.push_back(std::move(msg));
+                }
+              );
+            }
+            if (session->control.webrtc_microphone) {
+              session->control.webrtc_microphone->handle_signal(sig);
+            }
+          }
+        }
+      }
+#endif
+      return;
+    }
+
     if (type == remote_microphone::packet_type) {
 #ifdef _WIN32
       const bool decrypted_v2 = reinjected && (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2);
       if (remote_microphone::allowed(session->config.mlFeatureFlags, session->config.controlProtocolType, decrypted_v2) &&
-          !config::audio.remote_microphone_device.empty()) {
+          !config::audio.remote_microphone_device.empty() &&
+          (!session->control.webrtc_microphone || !session->control.webrtc_microphone->active())) {
         remote_microphone::frame_t frame {};
         if (remote_microphone::parse({reinterpret_cast<const unsigned char *>(payload.data()), payload.size()}, frame)) {
           if (!session->control.microphone) {
@@ -1706,6 +1828,8 @@ namespace stream {
       bool has_session_awaiting_peer = false;
       bool any_local_cursor_enabled = false;
       bool any_clipboard_sync_enabled = false;
+      bool any_webrtc_mic_active = false;
+      (void) any_webrtc_mic_active;
 
       {
         auto lg = server->_sessions.lock();
@@ -1730,6 +1854,10 @@ namespace stream {
             set_session_local_cursor_mode(session, false);
             session->control.cursor_tracker.reset();
             set_session_clipboard_sync_mode(session, false);
+#ifdef _WIN32
+            session->control.webrtc_microphone.reset();
+            session->control.microphone.reset();
+#endif
             pos = server->_sessions->erase(pos);
 
             if (session->control.peer) {
@@ -1778,6 +1906,11 @@ namespace stream {
               any_clipboard_sync_enabled = true;
               poll_and_send_clipboard_text(session);
             }
+#ifdef _WIN32
+            if (session->control.peer && poll_and_send_webrtc_mic_signals(session)) {
+              any_webrtc_mic_active = true;
+            }
+#endif
           }
 
           ++pos;
@@ -1790,7 +1923,7 @@ namespace stream {
         break;
       }
 
-      const auto poll_interval = any_local_cursor_enabled ? 16ms : (any_clipboard_sync_enabled ? 80ms : 150ms);
+      const auto poll_interval = any_webrtc_mic_active ? 5ms : (any_local_cursor_enabled ? 16ms : (any_clipboard_sync_enabled ? 80ms : 150ms));
       server->iterate(poll_interval);
     }
 
