@@ -1,12 +1,12 @@
 ---
-name: Build Windows Duo
+name: Build Windows Duo MicDiag
 permissions:
   contents: read
 
 on:
   push:
     branches:
-      - Duo
+      - codex/mic-diagnostics-20261216
   workflow_dispatch:
 
 concurrency:
@@ -111,28 +111,18 @@ jobs:
         run: |
           ./test_sunshine.exe --gtest_color=yes --gtest_filter="VelvetClipboardTest.*:DuoDisplayModeTest.*:VelvetMultiTouch*.*:VelvetCursorProtocol.*:Rtsp*Test.*:StreamControlTests.*:ControlPacketTests.*:Duomic*Test.*:DuoInputChannelTest.*:-DuomicBridgeTest.TakesTheBridgeFromAWriterThatHasGone"
 
-      - name: Package Windows Installer
-        run: |
-          strip --strip-debug build/sunshine.exe
-          makensis -V3 -NOCD packaging/windows/duo-installer.nsi
-
-      - name: Upload Sunshine Duo Installer
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: sunshine-duo-windows-amd64-installer
-          path: build/Sunshine-Duo-Windows-AMD64-installer.exe
-          if-no-files-found: error
-
-      - name: Stage Windows Runtime
+      - name: Stage portable diagnostic runtime
         shell: msys2 {0}
         run: |
+          strip --strip-debug build/sunshine.exe
           mkdir -p artifacts
           cp build/sunshine.exe artifacts/sunshine.exe
           cp -r build/assets artifacts/assets
+          cp /ucrt64/bin/zlib1.dll artifacts/zlib1.dll
 
-      - name: Upload Windows Runtime
+      - name: Upload diagnostic runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: sunshine-duo-windows-amd64
+          name: sunshine-duo-micdiag-windows-amd64
           path: artifacts
           if-no-files-found: error

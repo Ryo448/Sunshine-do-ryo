@@ -28,6 +28,7 @@
   #include <opus/opus.h>
 
   // local includes
+  #include "duomic_diagnostics.h"
   #include "duomic_echo.h"
   #include "logging.h"
 
@@ -270,6 +271,7 @@ namespace duomic {
      * @brief Give up the claim on the bridge, and destroy the decoder.
      */
     ~impl_t() {
+      report_diagnostics(true);
       const void *owner = this;
       if (bridge_owner.compare_exchange_strong(owner, nullptr) && bridge.get()) {
         InterlockedCompareExchange(&bridge.get()->header.writer_pid, 0, LONG(GetCurrentProcessId()));
@@ -286,7 +288,9 @@ namespace duomic {
      * @param payload The control-stream payload holding the frame.
      */
     void submit(std::string_view payload) {
+      diagnostics.on_arrival(GetTickCount64());
       if (!bridge.open()) {
+        ++diagnostics.counters.bridge_unavailable;
         if (!warned_no_bridge) {
           warned_no_bridge = true;
           BOOST_LOG(debug) << "The client sent microphone audio, but no Duo session is waiting for it"sv;
@@ -296,7 +300,13 @@ namespace duomic {
       }
 
       frame_t frame {};
-      if (!parse({reinterpret_cast<const unsigned char *>(payload.data()), payload.size()}, frame) || (have_sequence && !newer(frame.sequence, last_sequence))) {
+      if (!parse({reinterpret_cast<const unsigned char *>(payload.data()), payload.size()}, frame)) {
+        ++diagnostics.counters.malformed;
+        return;
+      }
+      diagnostics.on_sequence(frame.sequence);
+      if (have_sequence && !newer(frame.sequence, last_sequence)) {
+        ++diagnostics.counters.stale;
         return;
       }
 
@@ -307,12 +317,14 @@ namespace duomic {
       allowance = (std::min) (burst_frames, allowance + double(now - allowance_time) * frames_per_millisecond);
       allowance_time = now;
       if (allowance < 1) {
+        ++diagnostics.counters.rate_limited;
         return;
       }
       allowance -= 1;
 
       const void *owner = nullptr;
       if (!bridge_owner.compare_exchange_strong(owner, this) && owner != this) {
+        ++diagnostics.counters.writer_busy;
         return;
       }
 
@@ -329,6 +341,7 @@ namespace duomic {
         }
 
         if (writer != pid) {
+          ++diagnostics.counters.writer_busy;
           if (!warned_other_writer) {
             warned_other_writer = true;
             BOOST_LOG(warning) << "Another process is already the microphone for this Duo session"sv;
@@ -342,6 +355,7 @@ namespace duomic {
         int error = OPUS_OK;
         decoder = opus_decoder_create(48000, 1, &error);
         if (!decoder || error != OPUS_OK) {
+          ++diagnostics.counters.decode_errors;
           BOOST_LOG(warning) << "Couldn't create the microphone decoder"sv;
 
           return;
@@ -352,6 +366,7 @@ namespace duomic {
       // decoder write past the samples it was given.
       const auto decoded = opus_decode(decoder, frame.opus.data(), int(frame.opus.size()), pcm.data(), frame_samples, 0);
       if (decoded != frame_samples) {
+        ++diagnostics.counters.decode_errors;
         return;
       }
 
@@ -376,6 +391,7 @@ namespace duomic {
       MemoryBarrier();
       InterlockedExchange(&slot.stamp, LONG(sequence * 2 + 2));
       InterlockedExchange(&header.sequence, LONG(sequence));
+      diagnostics.on_write(sequence);
 
       if (!forwarded_any) {
         forwarded_any = true;
@@ -383,6 +399,26 @@ namespace duomic {
       }
     }
 
+    /**
+     * @brief Report the current diagnostic window at info level.
+     * @param closing Whether to report the remaining partial window on disconnect.
+     */
+    void report_diagnostics(bool closing = false) {
+      if (auto window = diagnostics.take(GetTickCount64(), closing)) {
+        BOOST_LOG(info) << "MIC_DIAG Duo pid="sv << GetCurrentProcessId()
+                        << " window_ms="sv << window->duration_ms << " received="sv << window->received
+                        << " first_seq="sv << window->first_sequence << " last_seq="sv << window->last_sequence
+                        << " seq_jumps_missing="sv << window->missing_in_jumps << " stale="sv << window->stale
+                        << " malformed="sv << window->malformed << " rate_limited="sv << window->rate_limited
+                        << " no_bridge="sv << window->bridge_unavailable << " writer_busy="sv << window->writer_busy
+                        << " decode_errors="sv << window->decode_errors << " written="sv << window->written
+                        << " bridge_seq="sv << window->bridge_sequence
+                        << " max_arrival_gap_ms="sv << window->max_arrival_gap_ms
+                        << " arrival_age_ms="sv << window->arrival_age_ms << " closing="sv << closing;
+      }
+    }
+
+    microphone_diagnostics_t diagnostics;  ///< Transport and bridge counters for this client.
     bridge_mapping_t bridge;  ///< This stream's view of the session's bridge.
     OpusDecoder *decoder {};  ///< The mono 48 kHz decoder, created on the first frame that needs one.
     bool have_sequence {};  ///< Whether a frame has been accepted, so whether a sequence number has a predecessor to be late against.
@@ -398,7 +434,9 @@ namespace duomic {
   bool available() {
     bridge_mapping_t bridge;
 
-    return bridge.open();
+    const bool ready = bridge.open();
+    BOOST_LOG(info) << "MIC_DIAG Duo bridge_available="sv << ready << " pid="sv << GetCurrentProcessId();
+    return ready;
   }
 
   #ifdef SUNSHINE_TESTS
@@ -459,5 +497,11 @@ namespace duomic {
 
   void microphone_t::submit(std::string_view packet) {
     state->submit(packet);
+  }
+
+  void microphone_t::report_diagnostics() {
+#ifdef _WIN32
+    state->report_diagnostics();
+#endif
   }
 }  // namespace duomic

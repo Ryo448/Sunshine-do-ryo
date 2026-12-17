@@ -64,9 +64,14 @@ namespace duomic {
      * @brief Take one microphone frame off the control stream and put the voice in it where the session can hear it.
      *
      * @param packet The payload of a control-stream message of type `duomic::packet_type`, with the type taken
-     *        off. Anything else is refused, and nothing about a refused payload is written to the log.
+     *        off.
      */
     void submit(std::string_view packet);
+
+    /**
+     * @brief Write a diagnostic summary if the current window has ended.
+     */
+    void report_diagnostics();
 
   private:
     struct impl_t;  ///< The bridge's own state, kept out of this header so that the bridge's platform details stay inside it.

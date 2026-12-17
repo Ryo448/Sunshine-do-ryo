@@ -1603,6 +1603,10 @@ namespace stream {
 
           auto session = *pos;
 
+          if (session->microphone) {
+            session->microphone->report_diagnostics();
+          }
+
           if (now > session->pingTimeout) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
             BOOST_LOG(info) << address << ": Ping Timeout"sv;
