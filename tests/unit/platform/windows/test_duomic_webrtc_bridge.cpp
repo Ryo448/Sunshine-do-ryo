@@ -26,6 +26,10 @@
 #include "src/platform/windows/webrtc_mic_loader.h"
 #include "src/webrtc_mic_protocol.h"
 
+namespace duomic::tests {
+  bool bridge_is_live(const std::string &mapping_name);
+}
+
 namespace {
   struct test_dmc3_header_t {
     std::uint32_t magic;
